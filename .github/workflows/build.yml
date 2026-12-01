@@ -53,7 +53,7 @@ jobs:
             done
           fi
 
-      - name: Vérifier le code sur l'ordinateur (mode hôte : compile et joue)
+      - name: "Vérifier le code sur l'ordinateur (mode hôte, compile et joue)"
         run: |
           mkdir -p build/host
           cc -O2 -Wall -Wno-unused-function -DDINGHY_HOST -DAPP_VER="\"2.0\"" \
