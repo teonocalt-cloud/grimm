@@ -1,0 +1,70 @@
+# Compilation automatique du firmware GR!MM pour le M-VAVE FM-1.
+# À placer dans le dépôt sous le nom : .github/workflows/build.yml
+# À chaque modification enregistrée (et sur demande, bouton « Run workflow »),
+# GitHub compile le firmware et le met à disposition dans « Artifacts » (grimm-firmware).
+name: Construire le firmware
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Pillow
+        run: pip install Pillow
+
+      - name: Outil de compilation JieLi (gardé en mémoire d'une fois sur l'autre)
+        uses: actions/cache@v4
+        with:
+          path: ~/.jieli
+          key: jieli-toolchain-v1
+
+      - name: Télécharger l'outil de compilation (la première fois)
+        run: |
+          if [ ! -x "$HOME/.jieli/toolchain/pi32v2/bin/clang" ]; then
+            sh tools/get_toolchain.sh
+          fi
+
+      - name: SDK JieLi AC79 (gardé en mémoire d'une fois sur l'autre)
+        uses: actions/cache@v4
+        with:
+          path: ~/fw-AC79_AIoT_SDK
+          key: ac79-sdk-V1.2.1_2023-12-13
+
+      - name: Télécharger le SDK (la première fois, quelques minutes)
+        run: |
+          if [ ! -f "$HOME/fw-AC79_AIoT_SDK/cpu/wl82/tools/uboot.boot" ]; then
+            for i in 1 2 3; do
+              rm -rf "$HOME/fw-AC79_AIoT_SDK"
+              git clone --depth 1 --branch AC79NN_SDK_V1.2.1_2023-12-13 \
+                https://gitee.com/Jieli-Tech/fw-AC79_AIoT_SDK.git "$HOME/fw-AC79_AIoT_SDK" && break
+              echo "Nouvel essai dans 30 s…"; sleep 30
+            done
+          fi
+
+      - name: Vérifier le code sur l'ordinateur (mode hôte : compile et joue)
+        run: |
+          mkdir -p build/host
+          cc -O2 -Wall -Wno-unused-function -DDINGHY_HOST -DAPP_VER="\"2.0\"" \
+             -Ifirmware/src -Ifirmware/gen -o build/host/grimm firmware/src/grimm.c
+
+      - name: Compiler le firmware du FM-1
+        run: sh build.sh
+
+      - name: Mettre le firmware à télécharger
+        uses: actions/upload-artifact@v4
+        with:
+          name: grimm-firmware
+          path: build/*.fwsc
+          if-no-files-found: error
