@@ -3,7 +3,7 @@
 # Copyright (C) 2026 GR!MM
 """GR!MM V2 (rc9): PRESETS turned through every factory sound while it plays, as the rc8 no-sound report had it. The
 effects as that FM-1 had them (TAPE WOW 127 SAT 127 TONE 99, GRAIN all up, DELAY, SPACE), every track's DLY, REV, GRAIN
-and TAPE tile at the top; then on T1 the 44 sounds one by one, a chord on each (MIDI; a LATCH sound's chord let go
+and TAPE tile at the top; then on T1 the 48 sounds one by one, a chord on each (MIDI; a LATCH sound's chord let go
 again), HOME's FX (KNOB 4) turned off and on again between them, the FX pages' MIX off and on now and then; then the
 same on T2. Checks: every sound sounds; no track's LEVEL, CUTOFF, RES, FX, sends, TAPE or PAN moved but by the knob
 that turned it (the probe after each); no mute, no solo; at the end T1 and T2 still sound, and their sends still work
@@ -18,7 +18,7 @@ from pathlib import Path
 EXE = sys.argv[1] if len(sys.argv) > 1 else "build/host/grimm"
 OUT = Path("build/host/presets")
 OUT.mkdir(parents=True, exist_ok=True)
-NPRE = 44
+NPRE = 48
 bad = 0
 
 
@@ -80,6 +80,7 @@ for track in (0, 1):
 fin = []
 for track in (0, 1):
     at(f"enc 1 {-1 if track == 0 else 1}", 300)
+    at("enc 6 -4", 300)                         # (back to NUNS: the DRUMS ring by themselves, a key let go or not)
     chord(track, t, t + 1200)
     fin.append((track, "up", t, t + 1200))
     t += 7000

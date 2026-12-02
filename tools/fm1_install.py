@@ -13,7 +13,8 @@ the FM-1 restarts and the installed identity is checked.
   fm1_install.py --info [--port NAME]
 
 If the FM-1 is still in update mode (an earlier install was cut off), the
-install finishes the write. Needs mido with python-rtmidi.
+install finishes the write. Needs mido with python-rtmidi; on Windows nothing
+(Windows' own MIDI, tools/fm1_winmm.py).
 
 Exit codes: 0 done, 1 cancelled or other error, 2 bad arguments or package,
 3 FM-1 not found, 4 connection lost or the device stopped, 5 timeout (no
@@ -512,9 +513,11 @@ def main(argv=None, backend=None, out=sys.stdout, ask=ask_tty):
     try:
         if backend is None:
             try:
-                backend = MidoBackend()
+                import fm1_winmm                # (mido's, else Windows' own MIDI: nothing to install there)
+                backend = fm1_winmm.backend()
             except ImportError:
-                raise InstallError("usage", "needs mido and python-rtmidi (pip install mido python-rtmidi)")
+                raise InstallError("usage", "needs mido and python-rtmidi (pip install mido python-rtmidi); "
+                                            "on Windows none: tools/fm1_winmm.py next to this file")
         return run(a, backend, out, ask)
     except InstallError as e:
         print(f"error: {e}", file=sys.stderr)

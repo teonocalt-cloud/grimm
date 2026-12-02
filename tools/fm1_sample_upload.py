@@ -93,41 +93,36 @@ class Link:
 
     def __init__(self):
         try:
-            import mido
             import fm1_install as fi
+            import fm1_winmm
+            backend = fm1_winmm.backend()       # (mido's, else Windows' own MIDI: nothing to install there)
         except ImportError:
-            sys.exit("needs mido: py -m pip install mido python-rtmidi")
-        self.mido = mido
-        backend = fi.MidoBackend()
+            sys.exit("needs mido: py -m pip install mido python-rtmidi (on Windows nothing: tools\\fm1_winmm.py)")
         dev = fi.Updater(backend).find()
         if not dev:
             ins = backend.input_names()
             sys.exit("FM-1 not found (USB data cable? another app using its MIDI port?)\n  MIDI inputs: " +
                      (", ".join(ins) if ins else "(none)"))
         ident, name = dev.id.text, dev.name
-        dev.link.close()
         if dev.id.loader:
+            dev.link.close()
             sys.exit(f"the FM-1 is in update mode ({ident}): finish the install first (tools\\fm1_install.py)")
         if not re.fullmatch(r"FM-1_966|FM-1_95\d", ident):   # (GR!MM 1.x, 2.x; 95N: its builds before 1.0)
+            dev.link.close()
             sys.exit(f"the FM-1 runs {ident}, not GR!MM (FM-1_966): install GR!MM first (tools\\fm1_install.py)")
-        out = fi.pair_output(name, backend.output_names())
-        if not out:
-            sys.exit(f"no MIDI output beside {name}")
-        self.i = mido.open_input(name)
-        self.o = mido.open_output(out)
-        time.sleep(0.3)
+        self.link = dev.link                    # (the handshake's ports, kept open)
         print(f"FM-1: {ident} (GR!MM) on {name}")
 
     def req(self, cmd, args, timeout=3.0):
-        for _ in self.i.iter_pending():
-            pass
-        self.o.send(self.mido.Message("sysex", data=HDR + [cmd] + list(args)))
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            for m in self.i.iter_pending():
-                if m.type == "sysex" and list(m.data[:4]) == HDR + [cmd]:
-                    return list(m.data[4:])
-            time.sleep(0.002)
+        self.link.drain()
+        self.link.send(bytes([0xF0] + HDR + [cmd] + list(args) + [0xF7]))
+        end = time.time() + timeout
+        while (left := end - time.time()) > 0:
+            p = self.link.read(left)
+            if p is None:
+                break
+            if list(p[1:5]) == HDR + [cmd]:
+                return list(p[5:-1])
         raise TimeoutError(f"no answer from GR!MM (cmd {cmd})")
 
     def info(self):

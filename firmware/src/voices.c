@@ -31,7 +31,7 @@
                                                  * at once: ~0.9 of its RELEASE, a voice's last ~16 LSB) */
 #define FIN_STEP (REL_FIN / 207)                /* Q24 a control step: 207 steps, ~150 ms */
 enum { ST_OFF, ST_ATK, ST_SUS, ST_REL, ST_FADE };
-enum { ENG_VA, ENG_FM, ENG_SAMPLE, ENG_VOICE, ENG_WHEEL, ENG_PHYS, ENG_PHASE, NENG };
+enum { ENG_VA, ENG_FM, ENG_SAMPLE, ENG_VOICE, ENG_WHEEL, ENG_PHYS, ENG_PHASE, ENG_DRUM, NENG };
 
 typedef struct {
     volatile uint32_t req;                      /* main loop: + 1 after want_* */
@@ -80,17 +80,15 @@ typedef struct {
     volatile int32_t pd_de, pd_dd, pd_pe, pd_pd;   /* (V2) PHASE ENV: DCW ENV (0 .. 127), its DECAY, PITCH ENV (-64 .. 63
                                                  * semitones), its DECAY (0 .. 127: 10 ms .. ~9.7 s, as ENV's DECAY) */
     volatile int32_t glide;                     /* (V2) SOURCE's GLIDE: 0 off, 1 .. 127 (~10 ms .. 2.5 s; vc_gl) */
-    volatile int32_t sc_has, sc_or, sc_os;      /* (V3.0) SCALE page's MODE SOLO: the track's own ROOT, SCALE (sc_has 0: none yet: the main's are used; saved as the code 0, or
-                                                 * 1 + ROOT x 14 + SCALE in spare bits: store.c own_pk) */
 } track_t;
-#define TRK_DEF {ENG_VA, {{0, 10, 90, 30}, {0, 64, 64, 20}, {0, 0, 127, 0}, {0, 12, 64, 10}, {4, 0, 40, 0}, {0, 64, 80, 64}, {0, 0, 60, 0}}, 100, 0, 100, 0, 64, 0, \
+#define TRK_DEF {ENG_VA, {{0, 10, 90, 30}, {0, 64, 64, 20}, {0, 0, 127, 0}, {0, 12, 64, 10}, {4, 0, 40, 0}, {0, 64, 80, 64}, {0, 0, 60, 0}, {0, 24, 64, 64}}, 100, 0, 100, 0, 64, 0, \
                  {22, 85, 127, 89}, 0, 0, 0, 0, 0, 4, 1, 50, 64, 0, 0, 0, 127, 0, 100, 0, 0, {{0}}}
 static track_t trk[NT] = {TRK_DEF, TRK_DEF, TRK_DEF, TRK_DEF};   /* VA: SAW, DETUNE 10, CUTOFF 90, RESONANCE 30
                                                  * (Felucca's ANALOG); FM: BELL as made, DETUNE 20; SAMPLE: slot 1,
                                                  * the whole sample, forward; VOICE: A, SHIFT 0, BUZZ 64, BREATH 10
                                                  * (Felucca's); WHEEL: 3BAR, PERC OFF, CLICK 40, DRIVE 0 (Felucca's);
                                                  * PHYS: MODAL, STRUCTURE 64, DAMP 80, bowed at 50 %; PHASE: SAW,
-                                                 * DCW 60, one line (Felucca's); LEVEL 100,
+                                                 * DCW 60, one line (Felucca's); DRUM: DUNGEON, as made; LEVEL 100,
                                                  * DLY 0, REV 100, GRN 0, PAN the middle; LATCH OFF; ENV: ATTACK
                                                  * 5 ms, DECAY 1 s, SUSTAIN 100 %, RELEASE 2 s; chord mode OFF (SCALE, CLOSE); ARP OFF (UP, 1/16,
                                                  * 1 octave, GATE 50 %); LFO DEPTH 0 (RATE ~1.7 s, PITCH, SINE);
@@ -155,6 +153,9 @@ static inline uint32_t vinc(int32_t p16)
     return inc + (uint32_t)((int32_t)(inc >> 12) * (tune_f + wow_f));
 }
 
+/* (V2) GENERATE's notes (gen.c): a voice's volume (0: full; else x / 256) and attack (0: the track's ATTACK; else
+ * GEN_ATK's k - 1), asked with the note (gen_vel, gen_atk: the next note_on's), taken as it begins */
+static uint8_t vc_vel[NV], vc_atk[NV], vc_wvel[NV], vc_watk[NV], gen_vel, gen_atk;
 #include "analog.c"                             /* the engines */
 #include "fm.c"
 #include "sampler.c"
@@ -162,12 +163,10 @@ static inline uint32_t vinc(int32_t p16)
 #include "wheel.c"
 #include "phys.c"
 #include "phase.c"
+#include "drums.c"                              /* (DRUM: the percussion kit) */
 static const engine_t *const ENGINES[NENG] = {&VA_ENGINE, &FM_ENGINE, &SAMPLE_ENGINE, &FORMANT_ENGINE, &WHEEL_ENGINE,
-                                              &PHYS_ENGINE, &PHASE_ENGINE};   /* (by ENG_) */
+                                              &PHYS_ENGINE, &PHASE_ENGINE, &DRUM_ENGINE};   /* (by ENG_) */
 
-/* (V2) GENERATE's notes (gen.c): a voice's volume (0: full; else x / 256) and attack (0: the track's ATTACK; else
- * GEN_ATK's k - 1), asked with the note (gen_vel, gen_atk: the next note_on's), taken as it begins */
-static uint8_t vc_vel[NV], vc_atk[NV], vc_wvel[NV], vc_watk[NV], gen_vel, gen_atk;
 static int32_t vc_wgl[NV], gl_want;             /* (V2) GLIDE: a voice's way to go, asked (gl_want: the next note_on's) */
 static uint8_t gen_lo, gen_hi;                  /* (V2) the next note_on's range, GENERATE's (0 0: none): its chord's
                                                  * notes past it folded in by octaves (grimm.c note_on) */
@@ -253,9 +252,19 @@ static int32_t env_tick(voice_t *v)
             v->stage = ST_ATK;                  /* the same note again (same engine): on up from where it is */
             vc_vel[v - vc] = vc_wvel[v - vc], vc_atk[v - vc] = vc_watk[v - vc], vc_gl[v - vc] = vc_wgl[v - vc];
             vc_pdl[v - vc][0] = vc_pdl[v - vc][1] = 65536;
+            if (v->eng == ENG_DRUM) drum_restrike(v);   /* (DRUM: struck again, over what still rings) */
         } else {
             v->stage = ST_FADE;                 /* another note: out first, then begin */
         }
+    }
+    if (v->eng == ENG_DRUM && (v->stage == ST_ATK || v->stage == ST_SUS || v->stage == ST_REL)) {
+        /* DRUM: a strike rings out by itself, no ENV (the engine's own decays): at full from the strike till the
+         * engine says it is silent; the key released only marks it (ST_REL: a voice to take first) */
+        if (v->stage == ST_ATK) v->stage = ST_SUS;
+        e = 1 << 24;
+        if (!drum_live(v)) e = 0, v->stage = ST_OFF;
+        v->env = e;
+        return e >> (9 - PB);                   /* (the velocity: the engine's, not GENERATE's volume curve) */
     }
     switch (v->stage) {
     case ST_ATK:
@@ -307,8 +316,6 @@ static int32_t env_tick(voice_t *v)
 #define VB 256u
 static void ctl_hook(void);                     /* grimm.c: a control block's notes (the main loop's asks, the
                                                  * sequencer), before the voices */
-static uint32_t vr_frame;                    /* audio: the frame of the block the control step being run starts at (click.c: a click starts as a
-                                                 * note does) */
 static uint32_t voices_render(int32_t (*tb)[VB], uint32_t n)
 {
     uint32_t b, i, k, used = 0, envd = 0;
@@ -318,7 +325,6 @@ static uint32_t voices_render(int32_t (*tb)[VB], uint32_t n)
     for (b = 0; b < n; b += CTL, vblock++) {
         wq = (wow_a | wow_b) ? wow_a + (wow_b - wow_a) * (int32_t)b / (int32_t)n : 0;   /* (V2: WOW's bend, a control
                                                  * step's; Q8) */
-        vr_frame = b;
         ctl_hook();
         for (k = 0; k < NV; k++)                /* nothing sounds and nothing is asked for: nothing to do */
             if (vc[k].stage != ST_OFF || vc[k].amp || vc[k].req != vc[k].seen) break;
