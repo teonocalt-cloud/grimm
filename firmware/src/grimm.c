@@ -2436,7 +2436,7 @@ static void app_main(void)
         {                                       /* DRUM: a DUNGEON key struck on the track selected, the sequencer
                                                  * stopped: the header names its instrument */
             static uint32_t dk_seen;
-            uint32_t h = dk_hits[sel] + sel * 0x10000u;
+            uint32_t h = dk_hits[sel] + (sel << 16);   /* (a track change counts too) */
             if (h != dk_seen) {
                 dk_seen = h;
                 if (!seq_on && dk_hit_name[sel] && trk[sel].eng == ENG_DRUM) hd_say(DK_NAME[(dk_hit_name[sel] - 1u) % DK_NNAME]);
