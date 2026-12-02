@@ -24,7 +24,8 @@ import { Client, VirtualFM1, LiveSender, MidiTransport, findFM1, OBJ, parseSound
          sameSettings, crc32, checkSamples, restoreSamples, EditorError, VOICE_TYPES, LINE2_WAVES, V2_SOUND_CONTROLS, PHASE_PD0,
          glideText, decayText, pctText, PITCH_TEXT, SEQ, emptyPattern, slotFromWork, slotWithPatterns, patternsFromSlot,
          patternsFromWork, slotTrack, patternFile, parsePatternFile, recallScript, stopScript, BTN_PLAY, chordTable, chordNotes, matchChord,
-         recWrite, recRest, recTie, makeGrouper, pcKeyNote, noteName, emptyStep } from "./editor_core.js";
+         recWrite, recRest, recTie, makeGrouper, pcKeyNote, noteName, emptyStep, SONG, emptySong, packSong, parseSong, readSong, sendSong,
+         songSupported, songLength, songToFile, songFromFile } from "./editor_core.js";
 
 let ex, data, size, started = false, rewinding = false;
 const { instance } = await WebAssembly.instantiate(readFileSync("web/dist/grimm.wasm"), {
@@ -60,7 +61,7 @@ const SCRIPT = [[100, "btn", BTN_HOME], [105, "enc", ENC_SELECT, 4], [110, "enc"
                 [710, "btn", BTN_EDIT], [720, "btn", BTN_EDIT], [730, "enc", ENC_KNOB1, 2], [740, "btn", BTN_EDIT],
                 [750, "btn", BTN_HOME], [760, "btn", BTN_HOME],
                 [765, "enc", ENC_SELECT, -3], [770, "enc", ENC_KNOB1, 80], [800, "keys", CHORD2],
-                [900, "keys", 0], [2000, "btn", BTN_HOME], [2010, "btn", BTN_HOME], [3000, "btn", BTN_FX],
+                [900, "keys", 0], [2000, "btn", BTN_HOME], [2010, "btn", BTN_HOME], [2020, "btn", BTN_HOME], [3000, "btn", BTN_FX],
                 [4000, "btn", BTN_FX], [5000, "down", BTN_FX], [5010, "keys", 1], [5020, "keys", 0], [5030, "up", BTN_FX],
                 [7000, "keys", CHORD2], [7100, "keys", 0], [7200, "enc", ENC_ALGORITHM, -1], [7300, "keys", CHORD1],
                 [7400, "keys", 0]];
@@ -224,6 +225,39 @@ check(saved === null, `settings: ${saved ? `saved at ${saved.ms} ms` : "not save
       const s5 = await cl.get(OBJ.SET, info.setSize), v5 = settingsOf(s5);
       check(sameSettings(sv, s5) && v5.velocity === 1 && v5.latch === 1 && settingsOf(s4).velocity === 0,
             "editor: SETTINGS: VELOCITY ON written beside LATCH, read back");
+    }
+    {                                                        // (V3.0: CLICK is not a setting: a byte with a bit past VELOCITY's is refused, as before V3.0)
+      const cur = await cl.get(OBJ.SET, info.setSize), bad = Uint8Array.from(cur);
+      bad[SET_V2] |= 4;
+      let rc = -1;
+      try { await cl.put(OBJ.SET, bad, info.fmt); } catch (e) { rc = e.rc; }
+      check(rc === 2 && (await cl.get(OBJ.SET, info.setSize))[SET_V2] === cur[SET_V2],
+            `editor: SETTINGS: a bit past LATCH and VELOCITY (3.0's test build kept CLICK there) is refused (rc ${rc}), the settings unchanged`);
+    }
+    {                                                        // (V3.0 THEMES: SYSTEM 3's THEME is bits 4, 5 of the same byte: written, read back, kept when the editor changes LATCH;
+      const cur = await cl.get(OBJ.SET, info.setSize), th = Uint8Array.from(cur);   // a theme this firmware has not (3) and the bits above GLOW (bit 6) are refused)
+      th[SET_V2] = (th[SET_V2] & 3) | 0x10;
+      await cl.put(OBJ.SET, th, info.fmt);
+      const t1 = await cl.get(OBJ.SET, info.setSize);
+      const kept = withSettings(t1, { mch: 0, clk: 0, latch: 1, velocity: 0 });
+      await cl.put(OBJ.SET, kept, info.fmt);
+      const t2 = await cl.get(OBJ.SET, info.setSize), rcs = [];
+      for (const b of [0x30, 0x70, 0x80]) {
+        const x = Uint8Array.from(t2); x[SET_V2] = b;
+        try { await cl.put(OBJ.SET, x, info.fmt); rcs.push(0); } catch (e) { rcs.push(e.rc); }
+      }
+      check(t1[SET_V2] === ((cur[SET_V2] & 3) | 0x10) && (t2[SET_V2] & 0x30) === 0x10 && (t2[SET_V2] & 1) === 1 && rcs.every((r) => r === 2) &&
+            (await cl.get(OBJ.SET, info.setSize))[SET_V2] === t2[SET_V2],
+            `editor: SETTINGS: THEME BRUTAL (bit 4) written and read back, kept when LATCH is changed by the editor; a theme past MINIMAL, GLOW with it and the bits above are refused (${rcs})`);
+      th[SET_V2] = (cur[SET_V2] & 3) | 0x60;                   // (MINIMAL, GLOW on: bits 5 and 6: written, read back, kept when VELOCITY changes)
+      await cl.put(OBJ.SET, th, info.fmt);
+      const m1 = await cl.get(OBJ.SET, info.setSize);
+      await cl.put(OBJ.SET, withSettings(m1, { mch: 0, clk: 0, latch: 0, velocity: 1 }), info.fmt);
+      const m2 = await cl.get(OBJ.SET, info.setSize);
+      check((m1[SET_V2] & 0x70) === 0x60 && (m2[SET_V2] & 0x70) === 0x60 && (m2[SET_V2] & 3) === 2,
+            `editor: SETTINGS: THEME MINIMAL (bit 5) with GLOW (bit 6) written and read back, kept when VELOCITY is changed by the editor (${m1[SET_V2].toString(16)}, ${m2[SET_V2].toString(16)})`);
+      th[SET_V2] = th[SET_V2] & 3;
+      await cl.put(OBJ.SET, th, info.fmt);
     }
     await cl.put(OBJ.SET, withSettings(s4, { mch: 0, clk: 0, latch: 0, velocity: 0 }), info.fmt);
   }
@@ -429,6 +463,24 @@ check(saved === null, `settings: ${saved ? `saved at ${saved.ms} ms` : "not save
     const slot0 = slotFromWork(work0, pats);                 // (an empty slot B: made of the working project's tracks)
     check(slot0.length === 2532 && slot0[0] === 1 && eq([...slot0.subarray(4, 212)], [...work0.subarray(0, 208)]) &&
           eq([...slot0.subarray(2404)], [...work0.subarray(2440, 2568)]), "sequencer: an empty slot made of the working project's tracks and FM patches");
+    {
+      const o = Uint8Array.from(work0);                      // (V3.0: a track's own SCALE, MODE SOLO: a code in byte 0 bits 5-6 and byte 1 bits 3-7 of the track's FM patch (work 2440 + 32 t) and byte 46 bit 3 of the track)
+      o[2440 + 32] |= 0x60, o[2441 + 32] |= 0x38, o[2 * 52 + 46] |= 8, o[227] |= 4;   // (T2: code 31; T3: its top bit; MODE SOLO)
+      const q = slotFromWork(o, pats), q2 = slotWithPatterns(q, pats);
+      check((q[2404 + 32] & 0x60) === 0x60 && (q[2405 + 32] & 0xf8) === 0x38 && (q[4 + 2 * 52 + 46] & 8) === 8 && eq([...q2.subarray(4, 212)], [...o.subarray(0, 208)]) &&
+            eq([...q2.subarray(2404)], [...o.subarray(2440, 2568)]),
+            "sequencer: a slot made of a project with own scales (FM patch bits, byte 46 bit 3) keeps every bit, and rewriting its patterns too; the editor never touches them");
+      const g = Uint8Array.from(work0);                      // (V3.0: a track's GENERATE: one byte in the bit 7 of the FM patch's bytes 3-6 and 8-11 (store.c gen_pk); T3's all set)
+      for (const p of [3, 4, 5, 6, 8, 9, 10, 11]) g[2440 + 64 + p] |= 0x80;
+      const r = slotFromWork(g, pats), r2 = slotWithPatterns(r, pats);
+      const gm = Uint8Array.from(g.subarray(2440, 2568));
+      for (const p of [3, 4, 5, 6, 8, 9, 10, 11]) gm[64 + p] &= 0x7f;
+      check(eq([...r.subarray(2404, 2532)], [...gm]) && eq([...r2.subarray(2404)], [...gm]) && (g[2440 + 64 + 3] & 0x80) === 0x80,
+            "sequencer: a slot made of a project with GENERATE saved carries none of it (bit 7 of FM patch bytes 3-6, 8-11 written 0: slots keep no GENERATE), every other FM byte as it was");
+      const sl = Uint8Array.from(slot0);                      // (a slot saved by V3.0-d97f1, with the bits in it: rewriting its patterns keeps it as it is; the firmware ignores them)
+      sl[2404 + 3] |= 0x80;
+      check((slotWithPatterns(sl, pats)[2404 + 3] & 0x80) === 0x80, "sequencer: a slot that has the (ignored) GENERATE bits keeps them when its patterns are rewritten: the editor changes only the patterns");
+    }
     await cl.canWrite(OBJ.SLOT + 1, slot0, info.fmt);
     await cl.put(OBJ.SLOT + 1, slot0, info.fmt);
     const back0 = await cl.get(OBJ.SLOT + 1, 2532);
@@ -476,6 +528,137 @@ check(saved === null, `settings: ${saved ? `saved at ${saved.ms} ms` : "not save
     check(!(vf.ex.web_lit_buttons() >>> BTN_PLAY & 1) && ok, "sequencer: stopped: PLAY dark, silent, a write is taken again");
     await cl.put(OBJ.SLOT + 1, new Uint8Array(2532), info.fmt);   // (slot B empty again, as at power-on)
   }
+
+// the SONG chain (GR!MM 3.0; the SEQUENCER's SONG row): object 11 on the virtual FM-1 (the firmware's own editor.c), the page's core
+{
+  const A = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const mk = (pat, rep) => ({ pat, rep });
+  check(["2.0", "2.0.2", "1.0", "2.9", "", "x"].every((v) => !songSupported(v)) && ["3.0", "3.0-dev", "3.1", "10.2"].every(songSupported),
+        "song: the version gate: 2.0, 2.0.2, 1.0 greyed out; 3.0, 3.0-dev, 3.1 on");
+  check(songSupported(info.firmware) && info.firmware === "3.0-dev", `song: the virtual FM-1 is GR!MM ${info.firmware}: the SONG row is on`);
+  const b = packSong({ mode: 2, steps: [mk(0, 2), mk(3, 16), mk(4, 1), ...Array.from({ length: 13 }, () => mk(1, 5))] });
+  check(b.length === 20 && b[0] === 0x08 && b[1] === (3 | 15 << 3) && b[2] === 4 && b[3] === (1 | 4 << 3) && b[16] === 2 && b[17] === 0 && b[19] === 0 &&
+        packSong(emptySong()).every((x, i) => x === (i < 16 ? 4 : 0)),
+        "song: packSong is the autosave's layout (a step: slot | (REPEATS - 1) << 3, byte 16 MODE, 17..19 zero); an empty song is 16 x END");
+  let seed = 777, ok = true;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) >>> 0; return (seed >>> 8) % n; };
+  for (let k = 0; k < 300; k++) {
+    const s = { mode: rnd(3), steps: Array.from({ length: 16 }, () => mk(rnd(5), 1 + rnd(16))) };
+    if (!A(parseSong(packSong(s)), s)) ok = false;
+  }
+  check(ok && songLength({ steps: [mk(1, 1), mk(2, 1), mk(4, 1), mk(0, 1)] }) === 2 && songLength(emptySong()) === 0 &&
+        songLength({ steps: Array.from({ length: 16 }, () => mk(0, 1)) }) === 16,
+        "song: 300 random songs pack and parse back the same; the chain's length is the steps before the first END");
+
+  const s0 = await readSong(cl, info);
+  check(A(s0, emptySong()), "song: a new virtual FM-1 reads an empty chain (16 x END, REPEATS 1), MODE OFF");
+  const s1 = { mode: 1, steps: [mk(0, 2), mk(1, 1), mk(2, 4), mk(3, 16), ...Array.from({ length: 12 }, () => mk(4, 1))] };
+  const back = await sendSong(cl, info, s1);
+  check(A(back, s1) && A(await readSong(cl, info), s1), "song: SEND TO FM-1 (PUT, then read back and checked) and READ FROM FM-1 give the same song");
+  const w = await cl.get(OBJ.WORK, SEQ.WORK_LEN), at = SEQ.WORK_LOCK + 4 * SEQ.LOCK;
+  check([...w.subarray(at, at + 17)].every((x, i) => x === packSong(s1)[i]),
+        "song: the working project (object 9, what the autosave keeps) holds it, in the same bytes");
+  const s2 = { mode: 2, steps: [mk(3, 1), mk(0, 16), mk(1, 3), ...Array.from({ length: 13 }, (_, i) => mk(i % 5, 1 + i))] };
+  vf.ex.web_buttons(1 << BTN_PLAY), vf.step(80), vf.ex.web_buttons(0), vf.step(80);   // PLAY
+  let rc = -1, msg = "";
+  try { await sendSong(cl, info, s2); } catch (e) { rc = e.rc, msg = e.message; }
+  check(!!(vf.ex.web_lit_buttons() >>> BTN_PLAY & 1) && rc === 3 && /PLAYING/.test(msg) && A(await readSong(cl, info), s1),
+        `song: while the FM-1 plays, SEND is refused (rc ${rc}: "${msg}"), the song unchanged, READ still works`);
+  vf.ex.web_buttons(1 << BTN_PLAY), vf.step(80), vf.ex.web_buttons(0), vf.step(80);   // STOP
+  check(A(await sendSong(cl, info, s2), s2) && A(await readSong(cl, info), s2), "song: stopped again: SEND is taken, at once");
+  await sendSong(cl, info, emptySong());                     // (as at power-on for what follows)
+
+  const pats = [0, 1, 2, 3].map(() => emptyPattern(16)), file = JSON.parse(JSON.stringify(patternFile(pats, { song: songToFile(s1) })));
+  check(A(songFromFile(file.song), s1) && A(parsePatternFile(file), pats) && songFromFile(JSON.parse(JSON.stringify(patternFile(pats))).song) === null,
+        "song: the pattern file keeps the song (SAVE FILE, LOAD FILE give the same); a file from before 3.0 has none: the song stays as it is");
+  let bad = 0;
+  for (const j of [{ mode: 1, steps: [] }, { mode: 1, steps: Array.from({ length: 16 }, () => [0]) }, null, { mode: 1 }]) { try { songFromFile(j); } catch { bad++; } }
+  const odd = songFromFile({ mode: 9, steps: Array.from({ length: 16 }, () => [9, 99]) });
+  check(bad === 4 && odd.mode === 2 && odd.steps.every((x) => x.pat === 4 && x.rep === 16), "song: a damaged song in a file is refused; odd values are brought within range");
+
+  const sent = [], spy = new Client({ request(f) { sent.push(f); return Promise.reject(new Error("a request went out")); } });
+  const old = { firmware: "2.0.2", fmt: 1 };
+  let m1 = "", m2 = "";
+  try { await readSong(spy, old); } catch (e) { m1 = e.message; }
+  try { await sendSong(spy, old, s1); } catch (e) { m2 = e.message; }
+  check(sent.length === 0 && /NEEDS GR!MM 3\.0/.test(m1) && /NEEDS GR!MM 3\.0/.test(m2),
+        `song: on GR!MM 2.0.2 READ and SEND say "NEEDS GR!MM 3.0" and send nothing (${sent.length} frames sent)`);
+}
+
+// CLICK (GR!MM 3.0, the metronome): SEQ held + F#3 on the virtual FM-1 (the firmware's own code): the setting, the key's light, the click in the sound
+{
+  const vf = await VirtualFM1.create(readFileSync("web/dist/grimm.wasm")), cl = new Client(vf);   // (a fresh one: the patterns empty, as at power-on)
+  vf.warmUp();
+  const info = await cl.info();
+  const peak = (ms, each) => {
+    let pk = 0;
+    for (let i = 0; i < ms; i++) {
+      vf.run();
+      if (each) each();
+      const n = vf.ex.web_avail();
+      if (n) {
+        vf.ex.web_want_frames(n), vf.ex.web_take();
+        const l = new Float32Array(vf.ex.memory.buffer, vf.ex.web_out_l(), n);
+        for (let k = 0; k < n; k++) pk = Math.max(pk, Math.abs(l[k]));
+        vf.ex.web_want_frames(0);
+      }
+    }
+    return pk;
+  };
+  const set0 = await cl.get(OBJ.SET, info.setSize), eqBytes = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  const bit = async () => (await cl.get(OBJ.SET, info.setSize))[SET_V2] >> 2 & 1;   // (CLICK is no setting: this stays 0)
+  const combo = () => { vf.ex.web_buttons(1 << 11), vf.step(80), vf.ex.web_keys(2), vf.step(80), vf.ex.web_keys(0), vf.step(80); };
+  const was = await bit();
+  combo();
+  const litHeld = vf.ex.web_lit_keys() >>> 1 & 1, on = await bit();
+  vf.ex.web_buttons(0), vf.step(80);
+  const litFree = vf.ex.web_lit_keys() >>> 1 & 1;
+  check(was === 0 && on === 0 && litHeld === 1 && litFree === 0 && eqBytes(await cl.get(OBJ.SET, info.setSize), set0),
+        `click: SEQ + F#3: CLICK on and F#3 lit while SEQ is held (${litHeld}), dark after (${litFree}); the settings are not touched (not saved)`);
+  vf.ex.web_master(760);                                    // (the virtual FM-1 is muted: MASTER up to hear it)
+  const lit = [], sample = () => lit.push(vf.ex.web_lit_keys() >>> 1 & 1);   // F#3's light, each millisecond from PLAY on (SEQ not held)
+  vf.ex.web_buttons(1 << BTN_PLAY);
+  for (let i = 0; i < 80; i++) vf.step(1), sample();
+  vf.ex.web_buttons(0);
+  const loud = peak(1200, sample);
+  const on1 = lit.filter((v, i) => v && !lit[i - 1]).length, runs = [];
+  for (let i = 0, n = 0; i <= lit.length; i++) { if (lit[i]) n++; else if (n) { runs.push(n); n = 0; } }
+  vf.ex.web_buttons(1 << BTN_PLAY), vf.step(80), vf.ex.web_buttons(0);
+  vf.step(300);
+  vf.ex.web_master(0);
+  check(loud > 0.005 && loud < 0.5, `click: PLAY with CLICK on, empty patterns: the click sounds in the browser build (peak ${loud.toFixed(3)})`);
+  check(on1 >= 2 && on1 <= 3 && runs.slice(0, 2).every((n, k) => (k === 0 ? n >= 130 && n <= 190 : n >= 45 && n <= 80)), `click: the F#3 light flashes with the clicks in the browser build (${on1} flashes in 1.2 s, the first ${runs[0]} ms long, the next ${runs[1]} ms)`);
+  const litBefore = vf.ex.web_lit_buttons() >>> BTN_PLAY & 1;
+  combo(); vf.ex.web_buttons(0), vf.step(80);
+  vf.ex.web_master(760);
+  vf.ex.web_buttons(1 << BTN_PLAY), vf.step(80), vf.ex.web_buttons(0);
+  const litNow = vf.ex.web_lit_buttons() >>> BTN_PLAY & 1;
+  const quiet = peak(1200);
+  vf.ex.web_buttons(1 << BTN_PLAY), vf.step(80), vf.ex.web_buttons(0);
+  vf.step(300);
+  vf.ex.web_master(0);
+  check((await bit()) === 0 && quiet < 0.0001, `click: SEQ + F#3 again: CLICK off, PLAY is silent (peak ${quiet.toFixed(5)}, PLAY lit before ${litBefore}, after ${litNow})`);
+}
+
+// the LEVELS page (GR!MM 3.0, HOME's 4th): on the virtual FM-1 (the firmware's own code), through the project (object 9): each knob its own track's LEVEL
+{
+  const vf = await VirtualFM1.create(readFileSync("web/dist/grimm.wasm")), cl = new Client(vf);
+  vf.warmUp();
+  const lv = async () => { const w = await cl.get(OBJ.WORK, SEQ.WORK_LEN); return [0, 1, 2, 3].map((t) => w[t * 52 + 38]); };   // (a track: LEVEL at byte 38)
+  const tapHome = () => { vf.ex.web_buttons(1 << 8), vf.step(60), vf.ex.web_buttons(0), vf.step(60); };
+  const l0 = await lv();
+  tapHome(), tapHome(), tapHome();                          // MIXER 1, MIXER 2, LEVELS
+  vf.ex.web_enc(2 + 2, -15), vf.step(80);                   // KNOB 3 (encoder 4)
+  const l1 = await lv();
+  vf.ex.web_enc(2, -30), vf.ex.web_enc(2 + 3, -8), vf.step(80);   // KNOB 1, KNOB 4
+  const l2 = await lv();
+  tapHome();                                                // back to HOME
+  vf.ex.web_enc(2, 10), vf.step(80);                        // HOME's KNOB 1 (VOLUME): the selected track (T1) again: the same value
+  const l3 = await lv();
+  check(l0.every((v) => v === 100) && l1[2] < 100 && [0, 1, 3].every((t) => l1[t] === 100) && l2[0] < 100 && l2[3] < 100 && l2[2] === l1[2] && l2[1] === 100 &&
+        l3[0] > l2[0] && l3[0] <= 100 + 27 && l3.slice(1).every((v, i) => v === l2[i + 1]),
+        `levels: LEVELS on the virtual FM-1: KNOB 3 moves T3's level only (${l0} -> ${l1}), KNOB 1 and 4 theirs (${l2}); HOME is back after it and its VOLUME moves T1's, the same value (${l3})`);
+}
 
 // STEP RECORD (the SEQUENCER's REC): the record logic of editor_core.js
 {
@@ -574,6 +757,9 @@ check(saved === null, `settings: ${saved ? `saved at ${saved.ms} ms` : "not save
   const set = await cl.get(OBJ.SET, 168), s1 = await cl.get(OBJ.SND, 64), f1 = await cl.get(OBJ.FACT, 64);
   const want = (k) => unpack7([...bytes(rec.frames[k].rx)].slice(14, -1));
   check(eq([...set], [...want(1)]) && eq([...s1], [...want(2)]) && recordOk(f1), "editor: the settings, sound 1 and factory sound 1 as the FM-1 sent them");
+  { const sent = [], spy = new Client({ request(f) { sent.push(f); return Promise.reject(new Error("sent")); } }); let m = "";
+    try { await sendSong(spy, info, emptySong()); } catch (e) { m = e.message; }
+    check(!songSupported(info.firmware) && sent.length === 0 && /NEEDS GR!MM 3.0/.test(m), `song: the FM-1 recording (GR!MM ${info.firmware}): the SONG row is greyed out, a SEND sends nothing`); }
   const smp = await cl.smpInfo();
   check(smp.length === 4 && smp[0].state >= 0, `editor: the samples' INFO as the FM-1 sent it (${smp.map((s) => s.state < 0 ? "?" : s.name || "-").join(", ")})`);
   function eq(a, b) { return a.length === b.length && a.every((x, i) => x === b[i]); }
@@ -598,9 +784,9 @@ check(saved === null, `settings: ${saved ? `saved at ${saved.ms} ms` : "not save
         /choir recordings: VocalSet \(Wilkins et al\., 2018\), CC BY 4\.0/.test(lic) && lic.includes("https://creativecommons.org/licenses/by/4.0/") &&
         ["Press Start 2P", "Terminus", "CC0 1.0", "Emscripten", "Dinghy", "Felucca", "SLOOP"].every((c) => html.includes(c)),
         "editor page and LICENSING.md: the VocalSet credit (CC BY 4.0, its link) added, the old credits still there");
-  check(info.firmware === "2.0" && meta.version === "2.0" && info.factory === 48 && meta.factory.length === 48 && /EDITOR 2\.0/.test(html) &&
+  check(info.firmware === "3.0-dev" && meta.version === "3.0-dev" && info.factory === 48 && meta.factory.length === 48 && /EDITOR 3\.0/.test(html) && !/EDITOR 2\.0/.test(html) &&
         /"FIRMWARE", "GR!MM " \+ i\.firmware/.test(js) && /\["FACTORY SOUNDS", i\.factory\]/.test(js),
-        `editor page: CONNECT shows GR!MM ${info.firmware} and ${info.factory} factory sounds; the header EDITOR 2.0`);
+        `editor page: CONNECT shows GR!MM ${info.firmware} and ${info.factory} factory sounds; the header EDITOR 3.0`);
   const names = meta.factory.map((x) => x.name), choirs = ["GREGORIAN", "PLAINCHANT", "CATHEDRAL CHOIR", "NUNS"];
   const srcs = meta.factory.map((x) => meta.engines[parseSound(Uint8Array.from(x.rec), meta).eng].name);
   check(names.length === 48 && new Set(names).size === 48 && choirs.every((c) => names.some((n) => n.toUpperCase() === c)) &&
@@ -618,6 +804,18 @@ check(saved === null, `settings: ${saved ? `saved at ${saved.ms} ms` : "not save
         /repeat\(8, minmax\(0, 1fr\)\)/.test(html) && /@media \(min-width: 900px\) \{ \.sqgrid/.test(html) && /canWrite\(OBJ\.SLOT \+ k, next/.test(js) &&
         /grimm-slot-\$\{L\}-backup/.test(js) && /slotWithPatterns\(cur, sq\.pats\)/.test(js) && /type: "reply"/.test(readFileSync("web/worklet.js", "utf8")),
         "editor page: the SEQUENCER section (grid 8 wide on a phone, 16 on a computer; IMPORT, SEND with a probe and a backup first, PREVIEW, files)");
+  check(/From GR!MM 3\.0 DRIVE is a send effect, like GRAIN, DELAY and SPACE/.test(html) && /AMOUNT 0 or MIX 0 =\s+no drive heard anywhere, whatever the sends/.test(html) &&
+        /On GR!MM 2\.x the DRIVE page drives the whole mix/.test(html) && /page === "DRIVE"/.test(js) && /HEARD THROUGH THE TRACKS' DRIVE SENDS/.test(js) &&
+        /GR!MM 2\.X: DRIVES THE WHOLE MIX/.test(js),
+        "editor page: the FX note and the DRIVE group say it is a send effect from GR!MM 3.0 (AMOUNT 0 or MIX 0: none heard), and what 2.x does");
+  check(["sq-song", "sq-song-blocks", "sq-song-mode", "sq-song-read", "sq-song-send", "sq-song-need", "sq-song-st"].every((i) => html.includes(`id="${i}"`)) &&
+        html.indexOf('id="sq-song"') > html.indexOf('id="sq-grid"') && html.indexOf('id="sq-song"') < html.indexOf('id="s-samples"') &&
+        /NEEDS GR!MM 3\.0<\/span>/.test(html) && /<option value="0">OFF<\/option><option value="1">SONG<\/option><option value="2">LOOP<\/option>/.test(html) &&
+        /#sq-song\.off \{ opacity/.test(html) && /songSupported\(conn\.info\.firmware\)/.test(js) && /classList\.toggle\("off", old\)/.test(js) &&
+        /\$\("sq-song-read"\)\.disabled = \$\("sq-song-send"\)\.disabled = !c \|\| old/.test(js) && /readSong\(conn\.client, conn\.info\)/.test(js) &&
+        /sendSong\(conn\.client, conn\.info, sq\.song\)/.test(js) && /patternFile\(sq\.pats, \{ song: songToFile\(sq\.song\) \}\)/.test(js) &&
+        /songFromFile\(j\.song\)/.test(js) && !/OBJ\.SONG/.test(js),
+        "editor page: the SONG row under the pattern grid (16 blocks, MODE, READ FROM FM-1, SEND TO FM-1); greyed out with NEEDS GR!MM 3.0 on a 2.x FM-1; kept in the pattern file; the page sends only through readSong / sendSong");
   check(["sq-rec", "sq-rest", "sq-tie", "sq-mon", "sq-octd", "sq-octu", "sq-midi", "sq-midi-scan", "sq-recst", "sq-recmsg"].every((i) => html.includes(`id="${i}"`)) &&
         /min-height: 44px/.test(html) && /\.sqgrid\.rec \.sqs\.sel \{[^}]*outline: 3px solid var\(--f\)/.test(html) &&
         /FM1_PORT = \/felucca\|fm-\?1\|m-\?vave\|gr!\?mm\/i/.test(js) && /localStorage\.getItem\(SQ_MIDI_KEY\)/.test(js) && /try \{ return localStorage/.test(js) && /try \{ localStorage\.setItem/.test(js) &&

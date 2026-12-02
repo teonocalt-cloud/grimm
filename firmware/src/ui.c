@@ -15,14 +15,59 @@
 
 #include "grimm_pixfont.h"
 
-#define UI_K RGB(0x0b, 0x0b, 0x0a)              /* the palette: black (the background), */
-#define UI_D RGB(0x26, 0x25, 0x1f)              /* dark */
-#define UI_M RGB(0x5e, 0x5b, 0x54)              /* mid */
-#define UI_L RGB(0xb8, 0xb4, 0xa9)              /* light */
-#define UI_W RGB(0xe8, 0xe4, 0xd8)              /* white */
-static const uint16_t UI_ACCENTS[4] = {RGB(0xc8, 0x32, 0x1e), RGB(0xd0, 0x8a, 0x1c), RGB(0x2f, 0x8f, 0x8a),
-                                       RGB(0x7a, 0x4f, 0xb0)};   /* red (the default), amber, teal, violet (SYSTEM) */
+/* (V3.0) the palette is the theme's: black (the background), dark, mid, light, white, the four accents (SYSTEM's COLOUR) and the three live-meter
+ * colours; the screens' code says UI_K .. UI_W, ui_acc and UI_METER_*, whichever theme is on */
+typedef struct { uint16_t k, d, m, l, w, acc[4], meter[3]; uint8_t ma[3], mb[3]; } ui_pal_t;   /* (ma .. mb: MIXER 1's LEVEL ramp, as 8-bit colours) */
+static const ui_pal_t UI_PAL_EYE = {RGB(0x0b, 0x0b, 0x0a), RGB(0x26, 0x25, 0x1f), RGB(0x5e, 0x5b, 0x54), RGB(0xb8, 0xb4, 0xa9), RGB(0xe8, 0xe4, 0xd8),
+                                    {RGB(0xc8, 0x32, 0x1e), RGB(0xd0, 0x8a, 0x1c), RGB(0x2f, 0x8f, 0x8a), RGB(0x7a, 0x4f, 0xb0)},   /* red (the default),
+                                                 * amber, teal, violet (SYSTEM) */
+                                    {RGB(0x3c, 0xa8, 0x4a), RGB(0xd8, 0xc0, 0x2a), RGB(0xd8, 0x32, 0x28)},   /* the live meters (LEVELS): green: a normal
+                                                 * level; yellow: loud; red: near the top */
+                                    {0x5e, 0x5b, 0x54}, {0xe8, 0xe4, 0xd8}};
+static const ui_pal_t *ui_pal = &UI_PAL_EYE;    /* the theme's now */
+#define UI_K (ui_pal->k)                        /* black (the background), */
+#define UI_D (ui_pal->d)                        /* dark */
+#define UI_M (ui_pal->m)                        /* mid */
+#define UI_L (ui_pal->l)                        /* light */
+#define UI_W (ui_pal->w)                        /* white */
+#define UI_ACCENTS (ui_pal->acc)                /* the accents */
 static uint16_t ui_acc = RGB(0xc8, 0x32, 0x1e); /* the accent */
+#define UI_METER_NORMAL (ui_pal->meter[0])
+#define UI_METER_LOUD (ui_pal->meter[1])
+#define UI_METER_HOT (ui_pal->meter[2])
+#define UI_METER_LOUD_FROM 4                    /* the first loud segment (-12 dBFS of the mix), */
+#define UI_METER_HOT_FROM 6                     /* .. the first near the top (-6 dBFS). The colours are the output's headroom shared among
+                                                 * the four tracks: green, all four could play at this level and never reach the output
+                                                 * limiter (OUT_LIM, -0.09 dBFS, MASTER at the top); yellow, they could not all; red, two
+                                                 * like it would */
+static const uint16_t UI_METER_FROM[8] = {163, 520, 1300, 3277, 8231, 13000, 16422, 19500};   /* a segment lights from this peak of
+                                                 * the track's part of the mix (Q15, 32767 = 0 dBFS): -46 -36 -28 -20 -12 -8 -6 -4.5 dBFS.
+                                                 * From the factory sounds (a 4-note chord, LEVEL 100: median -8.2, loudest -0.9 dBFS) and
+                                                 * the DRIVE send up through the DRIVE page (V3.0: two low supersaw notes, send 100 %: -3 ..
+                                                 * -7 dBFS by TYPE and AMOUNT; without the drive -14) */
+static uint16_t ui_meter_col(int32_t seg)
+{
+    return seg >= UI_METER_HOT_FROM ? UI_METER_HOT : seg >= UI_METER_LOUD_FROM ? UI_METER_LOUD : UI_METER_NORMAL;
+}
+/* (V3.0) THEME: what a theme brings is its palette, the places of the header, the picture and the knob blocks, and how they are drawn; the pages'
+ * logic is one (what is shown, when it changes). EYE is GR!MM's own look (the pixel art), BRUTAL the black, red and concrete one (firmware/src/brutal.c).
+ * A page's picture in the theme's own (native: screen coordinates) or borrowed from EYE (drawn at EYE's coordinates, moved by dx, dy) */
+typedef struct {
+    const ui_pal_t *pal;
+    int16_t hh;                                 /* the header: the top hh rows */
+    int16_t px, pw, py, ph, pyf, phf;           /* the picture's region: x, width, y, height (pyf, phf: MIXER 1's, the whole page) */
+    int16_t sy, sh, kw;                         /* the knob blocks: their top and height (x: 3 + 59 k), their width (56; MINIMAL's 59: the rules run on) */
+    int16_t dx, dy, dyf;                        /* a borrowed picture moved this far (MIXER 1's: dyf) */
+    uint8_t anim;                               /* HOME's own moving picture (the eye, the candles) */
+    uint8_t fit8;                               /* the header's text cut to fit in 8 px characters (ui_head_text) */
+    uint8_t bfin;                               /* the theme's kind: 0 EYE (the pixfont, the eye and the bats), 1 BRUTAL (hard edges, its fonts, the door), 2 MINIMAL (thin lines, Terminus, the outline eye) */
+    uint8_t tiles;                              /* HOME's picture shows the four tracks and its knob blocks the knobs (EYE: the slabs are the tracks) */
+    void (*head)(void);
+    void (*slab)(void);
+    void (*pic)(void);
+    int (*native)(void);                        /* this page's picture is the theme's own */
+} ui_theme_t;
+static const ui_theme_t *ui_th;                 /* the theme now (ui_theme_set) */
 #define UI_PIC_MS 40u                           /* the picture redrawn at most this often */
 #define UI_BAT_W 16                             /* the header's battery (and its tip) */
 #define UI_BOOT_MS 5600u                        /* the boot screen this long (V2: 3 s before; its pictures at half
@@ -34,10 +79,17 @@ static uint16_t ui_acc = RGB(0xc8, 0x32, 0x1e); /* the accent */
 /* ---- drawing in screen coordinates into a strip of a region */
 static int32_t ui_ox;                           /* the region's left edge (cv_oy: its strip's top) */
 static uint32_t ui_k;                           /* (the slab being drawn) */
-static void ui_rect(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t c) { cv_rect(x - ui_ox, y, w, h, c); }
+static int32_t ui_dx, ui_dy;                    /* (V3.0) a picture of another theme's frame: where its (0, 0) is, moved */
+static void ui_rect(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t c) { cv_rect(x + ui_dx - ui_ox, y + ui_dy, w, h, c); }
 static void ui_cell(int32_t x, int32_t y, uint16_t c) { ui_rect(PX0 + x * 4, PY0 + y * 4, 4, 4, c); }
+static int32_t br_ui_text(int32_t x, int32_t y, const char *s, int32_t sc, uint16_t c);   /* (brutal.c) */
+static int32_t mn_ui_text(int32_t x, int32_t y, const char *s, int32_t sc, uint16_t c);   /* (minimal.c) */
 static int32_t ui_text(int32_t x, int32_t y, const char *s, int32_t sc, uint16_t c)   /* pixfont x sc; the end */
 {
+    if (ui_th && ui_th->bfin) return ui_th->bfin == 2 ? mn_ui_text(x, y, s, sc, c) : br_ui_text(x, y, s, sc, c);   /* (V3.0: a picture borrowed from EYE: its text in the theme's fonts) */
+#ifdef DINGHY_HOST
+    if (ui_th && ui_th->bfin) host_ptext++;     /* (tests/brutal_test.py: BRUTAL draws none of EYE's pixfont) */
+#endif
     for (; *s; s++, x += 8 * sc) {
         uint32_t ch = (uint8_t)*s, r, b;
         const uint8_t *g = PIXFONT[(ch >= 32u && ch < 127u ? ch : '?') - 32u];
@@ -49,7 +101,7 @@ static int32_t ui_text(int32_t x, int32_t y, const char *s, int32_t sc, uint16_t
     return x;
 }
 static int32_t ui_len(const char *s) { int32_t n = 0; while (s[n]) n++; return n; }
-static void ui_region(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t bg, void (*f)(void))
+static void ui_region(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t bg, void (*f)(void))   /* (screen coordinates) */
 {
     int32_t rows = (int32_t)(CV_MAX / (uint32_t)w), y0, hh;
     for (y0 = y; y0 < y + h; y0 += rows) {
@@ -61,6 +113,11 @@ static void ui_region(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t bg, v
         cv_oy = 0;
         cv_blit((uint32_t)x, (uint32_t)y0);
     }
+}
+static void ui_regionp(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t bg, void (*f)(void))   /* (V3.0) the same for a picture's own coordinates:
+                                                 * moved as ui_rect moves them */
+{
+    ui_region(x + ui_dx, y + ui_dy, w, h, bg, f);
 }
 static uint32_t ui_rnd_s;                       /* the concepts' random: (s 9301 + 49297) mod 233280 */
 static uint32_t ui_rnd(uint32_t n) { ui_rnd_s = (ui_rnd_s * 9301u + 49297u) % 233280u; return ui_rnd_s * n / 233280u; }
@@ -80,8 +137,10 @@ static const char *const SRC_CODE[NENG] = {"VA", "FM", "SA", "VO", "WH", "PH", "
 
 /* ---- the header */
 static char ui_hb[12], ui_hl[24], ui_hr[12];    /* the button, the left, the right */
+static uint32_t ui_hmsg;                        /* (V3.0) the left is a message (a moment: SAVED, a sound's name, MIDI LEARN, ..) */
 static int32_t ui_bat;                          /* the battery as the header shows it (beside the tempo): bat_lvl x 2 +
                                                  * its blink (lowest: on, off), -1 none */
+static const char *const THEME_NAME[] = {"EYE", "BRUTAL", "MINIMAL"};   /* (V3.0) SYSTEM 3's THEME */
 static void ui_head_text(void)
 {
     const page_t *P = &PAGES[page];
@@ -108,8 +167,8 @@ static void ui_head_text(void)
             else put_s(e, (int32_t)(e - ui_hl) + ui_len(tg) <= room || !trk[sel].chord || !trk[sel].arp ? tg : "CH+ARP");
         }
     }
-    if (P->btn == BTN_SEL)                      /* (Scale: the chord mode, the track on the right) */
-        put_s(ui_hl, page == PG_CHORD ? (trk[sel].chord ? "CHORD ON" : "CHORD OFF") : trk[sel].chord ? "SCALE CHORD" : "SCALE");
+    if (P->btn == BTN_SEL)                      /* (Scale: the chord mode, the track on the right; V3.0: SOLO: "SCALE SOLO") */
+        put_s(ui_hl, page == PG_CHORD ? (trk[sel].chord ? "CHORD ON" : "CHORD OFF") : sc_mode ? "SCALE SOLO" : trk[sel].chord ? "SCALE CHORD" : "SCALE");   /* (V3.0: SOLO: "SCALE SOLO") */
     for (p = 0; p < NPAGE; p++)                 /* its number in the button's round: "1/2" */
         if (PAGES[p].btn == P->btn && pg_on(p)) {
             n++;
@@ -122,6 +181,7 @@ static void ui_head_text(void)
     }
     if (sv_wait && fm1_ms - sv_said < SV_SAY_MS)   /* (a save waits: a voice sounds, a latched note; said ~2 s) */
         put_s(ui_hl, "SAVES WHEN SILENT");
+    if (sl_wait) put_s(ui_hl, playing ? "SAVING ON STOP" : "SAVING WHEN SILENT");   /* (V3.0: a slot saved by hand waits for its flash write: said till it is written) */
     if (fm1_ms < hd_until) put_s(ui_hl, hd_msg);   /* (a moment: SAVED, LOADED, a sound's name) */
     if (learn_st) put_s(ui_hl, learn_st == 1u ? "TURN A KNOB" : "MOVE A CC");   /* (MIDI LEARN, till it ends) */
     if (as_err) put_s(ui_hl, "SAVE ERROR: RETRYING");
@@ -152,13 +212,14 @@ static void ui_head_text(void)
                                                  * fit) */
         int32_t room = (232 - 8 * (int32_t)ui_len(SONG_MODE_NAME[song_mode]) - 8 - 21 - 8 * ui_len(ui_hb)) / 8;
         put_s(ui_hr, SONG_MODE_NAME[clamp(song_mode, 0, NSONGMODE - 1)]);
-        if (room >= 0 && ui_len(ui_hl) > room) ui_hl[room] = 0;
+        if (ui_th->fit8 && room >= 0 && ui_len(ui_hl) > room) ui_hl[room] = 0;
         ui_bat = -1;                            /* (no tempo: no battery) */
     }
-    {                                           /* the left fits beside the right (the battery, the tempo); a message
+    ui_hmsg = fm1_ms < hd_until || (sv_wait && fm1_ms - sv_said < SV_SAY_MS) || sl_wait || as_err || learn_st || save_held;   /* (a message in the left) */
+    if (ui_th->fit8) {                          /* the left fits beside the right (the battery, the tempo); a message
                                                  * that does not: the right side gives way while it shows; then cut */
         int32_t x0 = 3 + 10 + 8 * ui_len(ui_hb) + 3 + 5, rw = 8 * ui_len(ui_hr) + (ui_bat >= 0 ? UI_BAT_W + 4 : 0), room;
-        int msg = fm1_ms < hd_until || (sv_wait && fm1_ms - sv_said < SV_SAY_MS) || as_err || learn_st || save_held;
+        int msg = fm1_ms < hd_until || (sv_wait && fm1_ms - sv_said < SV_SAY_MS) || sl_wait || as_err || learn_st || save_held;
         room = (232 - (rw ? rw + 8 : 0) - x0) / 8;
         if (msg && ui_len(ui_hl) > room) ui_hr[0] = 0, ui_bat = -1, room = (232 - x0) / 8;
         if (room >= 0 && ui_len(ui_hl) > room) ui_hl[room] = 0;
@@ -191,9 +252,12 @@ static void ui_head_draw(void)
 }
 
 /* ---- the slabs: KNOB 1..4 of the page */
-typedef struct { char lab[12], val[12]; uint8_t fill, acc, dim, warn; } slab_t;   /* (rc9) warn: 1 "CUT", 2 "DRY" under
+typedef struct { char lab[12], val[12]; uint8_t fill, acc, dim, warn, sel; } slab_t;   /* (rc9) warn: 1 "CUT", 2 "DRY" under
                                                  * the label (HOME) */
 static slab_t ui_sl[4], ui_slab_shown[4];
+static uint32_t ui_kn_pg = 0xFFFFFFFFu, ui_kn_last;   /* (V3.0) the knob turned last, and on which page: BRUTAL's selected block */
+static void ui_pic_draw(void);
+#include "brutal.c"                           /* (V3.0) the BRUTAL theme */
 static const char *const LONG_LAB[][2] = {
     {"RESONANCE", "RES"}, {"POSITION", "POS"}, {"AMOUNT", "AMT"}, {"DETUNE", "DTUNE"}, {"DRAWBARS", "BARS"},
     {"STRUCTURE", "STRUCT"}, {"SATURATION", "SAT"},
@@ -291,8 +355,10 @@ static void ui_slab_make(uint32_t k, slab_t *S)
     uint32_t eng = sel_eng();
     char t[32];
     S->acc = S->dim = S->warn = 0;
+    S->sel = ui_kn_pg == page && ui_kn_last == k;   /* (BRUTAL's selected block: the knob turned last on this page) */
     S->val[0] = 0;
     ui_label(S->lab, name[0] ? name : "-");
+    if (page == PG_SYS3 && k == 3u && p) put_s(S->lab, "GLOW");   /* (V3.0: MINIMAL's: the knob is there only in it) */
     if (page == PG_GRID && k == 3u) put_s(S->lab, "LEN");   /* (Seq's; SAMPLE keeps its LENGTH) */
     if (!PAGES[page].built) {                   /* (named, nothing behind it yet) */
         S->fill = 0;
@@ -302,7 +368,7 @@ static void ui_slab_make(uint32_t k, slab_t *S)
     }
     if (page == PG_PERFORM) { perform_slab(k, S); return; }   /* (what the tricks do, no knobs) */
     if (PAGES[page].btn == BTN_SEQ && sel_held) { S->dim = 0; lock_slab(k, S); return; }   /* (the step's locks) */
-    if (!p) { S->fill = 0; if (page == PG_PROJECTS) put_s(S->val, "-"); return; }   /* ("-": no knob there) */
+    if (!p) { S->fill = 0; if (page == PG_PROJECTS || page == PG_GENSAVE) put_s(S->val, "-"); return; }   /* ("-": no knob there) */
     S->fill = (uint8_t)((clamp(v, 0, mx) * 8 + mx / 2) / (mx ? mx : 1));
     if (page == PG_GRID && k == 0u && v) S->fill = (uint8_t)(1 + (v - 1) * 7 / 126);   /* (a note: at least 1) */
     switch (page) {
@@ -356,15 +422,20 @@ static void ui_slab_make(uint32_t k, slab_t *S)
         }
         else ui_time(S->val, 10u * pow2_q16(clamp(v, 0, 127) * 15));
         return;
-    case PG_SYS3: put_s(S->val, k ? (v ? "ON" : "OFF") : v ? "OFF" : "SOUND"); return;   /* (V2) LATCH: FROM SOUND,
-                                                 * ALWAYS OFF; VELOCITY: OFF, ON */
+    case PG_SYS3:                               /* (V2) LATCH: FROM SOUND, ALWAYS OFF; VELOCITY: OFF, ON; (V3.0) THEME: its name */
+        if (k == 2u) { put_s(S->val, THEME_NAME[clamp(v, 0, (int32_t)THEME_N - 1)]); return; }
+        put_s(S->val, k ? (v ? "ON" : "OFF") : v ? "OFF" : "SOUND");
+        return;
     case PG_SOUNDS:
         if (k == 0u) { ui_3(S->val, (uint32_t)v + 1u); return; }
         if (k == 1u) { ui_squeeze(S->val, CAT_NAME[clamp(v, 0, NCAT - 1)]); return; }
         if (k == 2u) { put_s(S->val, v ? ENGINES[clamp(v - 1, 0, NENG - 1)]->name : "ALL"); return; }
         put_s(S->val, SV_ACT[clamp(v, 0, 2)]);
         return;
-    case PG_SCALE: put_s(S->val, k ? SC_SHORT[clamp(v, 0, NSCALE - 1)] : SC_NOTE[clamp(v, 0, 11)]); return;
+    case PG_SCALE:
+        if (k == 3u) put_s(S->val, v ? "SOLO" : "MIX");   /* (V3.0: MODE) */
+        else put_s(S->val, k ? SC_SHORT[clamp(v, 0, NSCALE - 1)] : SC_NOTE[clamp(v, 0, 11)]);
+        return;
     case PG_SONG:
         if (k == 0u || k == 2u) {               /* SECTION, REPEATS: "03" */
             v = clamp(v + (k ? 0 : 1), 1, 16);
@@ -388,7 +459,7 @@ static void ui_slab_make(uint32_t k, slab_t *S)
         else ui_3(S->val, (uint32_t)clamp(v, 10, 100));
         return;
     case PG_CHORD: put_s(S->val, k ? VC_NAME[clamp(v, 0, NVOICING - 1)] : CH_SHORT[clamp(v, 0, NCHORD - 1)]); return;
-    case PG_PROJECTS:
+    case PG_PROJECTS: case PG_GENSAVE:
         if (k == 0u) { S->val[0] = (char)('A' + (v & 3)), S->val[1] = 0; return; }
         put_s(S->val, PJ_ACT[clamp(v, 0, 3)]);
         return;
@@ -414,16 +485,25 @@ static void ui_slab_make(uint32_t k, slab_t *S)
         if (k == 0u) fm_ratio_text(S->val, (uint32_t)clamp(fm_op, 0, 5));
         else ui_3(S->val, (uint32_t)clamp(v, 0, 99));
         return;
-    case PG_HOME:                               /* the four tracks (the knobs are the selected one's: VOLUME, CUTOFF,
+    case PG_HOME: case PG_LEVELS:               /* (V3.0: BRUTAL's HOME shows the tracks as tiles: its blocks the knobs: VOLUME, CUTOFF, RESONANCE, FX of the
+                                                 * selected track, as the header says them; LEVELS: the same four slabs, the knobs T1..T4's LEVEL, no track in the
+                                                 * accent) the four tracks (the knobs are the selected one's: VOLUME, CUTOFF,
                                                  * RESONANCE, FX; the header says what they change): "T2 FM", its LEVEL;
                                                  * the selected track in the accent; MUTE */
+        if (page == PG_HOME && ui_th->tiles) {
+            if (k == 1u) hz_text(S->val, trk[sel].cut, trk[sel].ftype);
+            else if (k == 3u) put_s(put_u(S->val, (uint32_t)clamp(trk[sel].fx, 0, 200)), "%");
+            else ui_3(S->val, ui_pc(k ? trk[sel].res : trk[sel].level));
+            return;
+        }
         put_s(put_s(put_u(put_s(S->lab, "T"), k + 1u), " "), SRC_CODE[clamp(trk[k].eng, 0, NENG - 1)]);
         S->warn = (uint8_t)(trk_closed(k) ? 1u : trk_dry(k) ? 2u : 0u);   /* (rc9: its filter closed, "CUT"; its FX 0
                                                  * with a send up, "DRY": under its label, while so) */
+        if (trk[k].chord) S->warn |= 4u;        /* (V3.0: its chord mode on: "CHD", first of the tags under the label) */
         S->fill = (uint8_t)((clamp(trk[k].level, 0, 127) * 8 + 63) / 127);
         ui_3(S->val, ui_pc(trk[k].level));
         if (trk_quiet >> k & 1u) { put_s(S->val, "MUTE"); S->dim = 1; }
-        S->acc = k == sel;
+        S->acc = page == PG_HOME && k == sel;
         return;
     case PG_MIX2:                               /* PAN; (V2) the track filter's TYPE, POS */
         if (k == 1u) put_s(S->val, FT_NAME[clamp(v, 0, NFTYPE - 1)]);
@@ -468,10 +548,11 @@ static void ui_slab_draw(void)
     uint16_t fc = S->acc ? ui_acc : UI_L;
     ui_rect(x, 165, 56, 72, UI_D);
     ui_text(x + 4, 170, S->lab, 1, UI_L);
-    if (S->warn) ui_text(x + 4, 180, S->warn == 1u ? "CUT" : "DRY", 1, ui_acc);   /* (rc10: small, red, under the label;
-                                                 * the label as ever) */
-    for (j = 0; j < 8; j++)                     /* 8 segments: light (the accent) filled, black empty */
-        ui_rect(x + 4 + j * 6, 190, 5, 14, j < S->fill ? fc : UI_K);
+    if (S->warn & 4u) ui_text(x + 4, 180, "CHD", 1, ui_acc);   /* (V3.0: chord mode on: first under the label) */
+    if (S->warn & 3u) ui_text(x + 4, S->warn & 4u ? 188 : 180, (S->warn & 3u) == 1u ? "CUT" : "DRY", 1, ui_acc);   /* (rc10: small, red, under the
+                                                 * label; the label as ever; V3.0: under CHD when both: a line lower) */
+    for (j = 0; j < 8; j++)                     /* 8 segments: light (the accent) filled, black empty; two tags: 8 px lower */
+        ui_rect(x + 4 + j * 6, (S->warn & 4u) && (S->warn & 3u) ? 198 : 190, 5, 14, j < S->fill ? fc : UI_K);
     if (n <= 3) ui_text(x + 4, 214, S->val, 2, S->dim ? UI_M : S->acc ? ui_acc : UI_L);
     else ui_text(x + 4, 222, S->val, 1, S->dim ? UI_M : UI_L);
 }
@@ -504,16 +585,16 @@ static void ui_sprite(int32_t x, int32_t y, int32_t s, const char *const *rows, 
 }
 static int ui_in(int32_t x, int32_t y, int32_t w, int32_t h)   /* does (x, y, w, h) reach into the region being drawn */
 {
+    x += ui_dx, y += ui_dy;
     return x < ui_ox + (int32_t)cv_w && x + w > ui_ox && y < -cv_oy + (int32_t)cv_h && y + h > -cv_oy;
 }
 /* the eye at (x, y), 5 px a cell: its lids k open (4: wide, 0: shut; the lid's edge a light row), the iris dx, dy cells
  * off the middle (inside the white only) */
 static int32_t ui_eye_tiny;                     /* (V2: the boot's startled eye: its pupil shrunk to a point) */
+static const char *const ui_iris[2][4] = {{".aaaa.", "aawkaa", "aakkaa", ".aaaa."}, {".aaaa.", "aawaaa", "aaakaa", ".aaaa."}};   /* the iris, a pupil and a startled one */
 static void ui_eye(int32_t x, int32_t y, int32_t k, int32_t dx, int32_t dy)
 {
-    static const char *const IRIS_N[4] = {".aaaa.", "aawkaa", "aakkaa", ".aaaa."}, *const IRIS_T[4] = {".aaaa.", "aawaaa",
-                                                                                                     "aaakaa", ".aaaa."};
-    const char *const *IRIS = ui_eye_tiny ? IRIS_T : IRIS_N;
+    const char *const *IRIS = ui_iris[ui_eye_tiny ? 1 : 0];
     int32_t r, c;
     if (!ui_in(x, y, 80, 40)) return;
     for (r = 0; r < 8; r++) {
@@ -555,6 +636,29 @@ static uint8_t cn_h[NT], cn_s[NT], cn_n[NT];    /* a candle: its flame's rows (0
 static int32_t ey_k = 4, ey_dx, ey_dy, ey_tx, ey_ty, ey_bl, ey_doze;   /* the eye: lids, iris, its target, the blink's
                                                  * frame (0: none), dozing */
 static uint32_t an_rng = 0x2545F491u, an_e[NT], an_avg, an_n, an_sound_t, an_blink_t, an_next, an_drift_t;
+static int32_t ey_look = -1;                    /* (V3.0) the track the eye looks at (-1: none: its own animation) .. */
+static uint32_t ey_look_end, ey_sel;            /* .. until this time (~2 s after the last change); the track selected when last looked */
+static uint8_t ey_lv[NT], ey_ok;                /* (the tracks' VOLUMEs when last looked; a first look taken) */
+static void ey_watch(int home)                  /* (V3.0) the eye looks at the track you work on: a track's VOLUME changed (KNOB 1, a MIDI-learned CC) or the selected track did: on HOME
+                                                 * (the EYE theme's), its pupil goes to that track's candle (ui_home_frame) for ~2 s after the last change. Seen from the values (the
+                                                 * main loop's, nothing in the audio): kept up to date on every page, so what was changed elsewhere is no news on HOME; a project or
+                                                 * a slot coming in changes several VOLUMEs at once: no hand's doing */
+{
+    uint32_t t, n = 0, who = 0;
+    int32_t look = -1;
+    for (t = 0; t < NT; t++) {
+        int32_t v = clamp(trk[t].level, 0, 127);
+        if (ey_ok && v != (int32_t)ey_lv[t]) n++, who = t;
+        ey_lv[t] = (uint8_t)v;
+    }
+    if (ey_ok && n == 1u) look = (int32_t)who;
+    else if (ey_ok && !n && sel != ey_sel) look = (int32_t)(sel & 3u);
+    ey_ok = 1, ey_sel = sel;
+    if (look < 0 || !home) return;
+    ey_look = look, ey_look_end = fm1_ms + 2000u;
+    if (ey_doze) ey_doze = 0, ey_bl = 1;        /* (as a note does: it wakes, with a blink) */
+    an_sound_t = fm1_ms;
+}
 static uint32_t an_rnd(uint32_t n)
 {
     an_rng ^= an_rng << 13, an_rng ^= an_rng >> 17, an_rng ^= an_rng << 5;
@@ -655,7 +759,7 @@ static void pic_home(void)                      /* Main: the webs, the stars, th
     }
 }
 static void ui_pic_draw(void);
-static void ui_home_part(int32_t x, int32_t y, int32_t w, int32_t h) { ui_region(x, y, w, h, UI_K, ui_pic_draw); }
+static void ui_home_part(int32_t x, int32_t y, int32_t w, int32_t h) { ui_regionp(x, y, w, h, UI_K, ui_th->pic); }
 static void ui_home_frame(int draw)             /* a frame of HOME's picture (draw: what changed, drawn) */
 {
     static const int8_t BLINK[6] = {4, 2, 0, 0, 2, 3};   /* (a blink's lids, a frame each) */
@@ -717,6 +821,12 @@ static void ui_home_frame(int draw)             /* a frame of HOME's picture (dr
     } else if (fm1_ms >= an_drift_t) {          /* (dozing: somewhere else now and then) */
         ey_tx = (int32_t)an_rnd(5) - 2, ey_ty = (int32_t)an_rnd(2);
         an_drift_t = fm1_ms + 1200u + an_rnd(1500);
+    }
+    if (ey_look >= 0) {                         /* (V3.0) looking at a track's candle (T1 far left .. T4 far right, a little down), a cell at a time as ever;
+                                                 * after the time the targets above are the eye's own again, and the iris goes back to them the same way */
+        static const int8_t LOOK_X[NT] = {-3, -1, 1, 3};
+        if ((int32_t)(ey_look_end - fm1_ms) > 0) ey_tx = LOOK_X[ey_look & 3], ey_ty = 1;
+        else ey_look = -1;
     }
     an_avg = (an_avg * 7u + loud) / 8u;
     if (!ey_bl && fm1_ms >= an_next) ey_bl = 1; /* (now and then) */
@@ -808,12 +918,11 @@ static void fm_place(const uint8_t *tg, int32_t *x2, uint32_t o)   /* operator o
     }
     x2[o] = hi < 0 ? 2 * fm_slot++ : (lo + hi) / 2;
 }
-static void fm_algo_draw(uint32_t alg, int32_t sel_op)
+static int32_t fm_layout(uint32_t alg, uint8_t *tg, uint32_t *car, int32_t *fbin, int32_t *fbout, int32_t *x2, int32_t *dep)   /* the operators' places: x2 (half
+                                                 * columns), dep (the rows above the carriers); -> the columns */
 {
-    uint8_t tg[6];
-    uint32_t car, o, j, r;
-    int32_t fbin, fbout, x2[6], dep[6], w, bw, lo = 999, hi = -1;
-    fm_wiring(alg, tg, &car, &fbin, &fbout);
+    uint32_t o, j, r;
+    fm_wiring(alg, tg, car, fbin, fbout);
     for (o = 0; o < 6u; o++) x2[o] = -1, dep[o] = 0;
     for (r = 0; r < 6u; r++)                    /* (a modulator a row above the highest it modulates) */
         for (o = 0; o < 6u; o++)
@@ -821,7 +930,7 @@ static void fm_algo_draw(uint32_t alg, int32_t sel_op)
                 if (tg[o] >> j & 1u && dep[j] + 1 > dep[o]) dep[o] = dep[j] + 1;
     fm_slot = 0;
     for (o = 0; o < 6u; o++)
-        if (car >> o & 1u) fm_place(tg, x2, o);
+        if (*car >> o & 1u) fm_place(tg, x2, o);
     for (o = 0; o < 6u; o++) {                  /* (one over several: between them) */
         int32_t a = 999, b = -1, n = 0;
         for (j = 0; j < 6u; j++)
@@ -829,7 +938,14 @@ static void fm_algo_draw(uint32_t alg, int32_t sel_op)
         if (n > 1) x2[o] = (a + b) / 2;
         if (x2[o] < 0) x2[o] = 2 * fm_slot++;
     }
-    w = 216 / (fm_slot ? fm_slot : 1), bw = w - 6 < 28 ? w - 6 : 28;
+    return fm_slot ? fm_slot : 1;
+}
+static void fm_algo_draw(uint32_t alg, int32_t sel_op)
+{
+    uint8_t tg[6];
+    uint32_t car, o, j;
+    int32_t fbin, fbout, x2[6], dep[6], w, bw, lo = 999, hi = -1;
+    w = 216 / fm_layout(alg, tg, &car, &fbin, &fbout, x2, dep), bw = w - 6 < 28 ? w - 6 : 28;
 #define FMX(o) (PX0 + w / 2 + x2[o] * w / 2)
 #define FMY(o) (106 - dep[o] * 22)
     for (o = 0; o < 6u; o++)                    /* the lines: down, across, down */
@@ -1073,6 +1189,43 @@ static void pic_phys(void)                      /* the model's body: a bar, a st
     }
 }
 
+static void pic_drum(void)                      /* DRUM: the kit's instrument (a drum head, a timpani's bowl, a gong in
+                                                 * its frame, a bell), the red cell where it is struck (COLOR: towards
+                                                 * the rim, brighter); the header names DUNGEON's hits */
+{
+    const volatile int32_t *p = trk[sel].p[ENG_DRUM];
+    int32_t kit = clamp(p[0], 0, DK_NKIT - 1), co = clamp(p[3], 0, 127), x, y;
+    char r[16];
+    drum_text(p, 1, r);
+    ui_caption(DK_KIT_NAME[kit], r);
+    if (kit == 2) {                             /* GONGS: a disc hung in its frame */
+        for (x = 6; x < 48; x++) ui_cell(x, 1, UI_M);
+        for (y = 1; y < 30; y++) ui_cell(6, y, UI_M), ui_cell(47, y, UI_M);
+        for (y = 3; y < 29; y++)
+            for (x = 10; x < 44; x++) {
+                int32_t dx = x - 27, dy = (y - 16) * 4 / 3, d = dx * dx + dy * dy;
+                if (d <= 16 * 16) ui_cell(x, y, d >= 14 * 14 ? UI_L : d < 4 * 4 ? UI_L : UI_D);
+            }
+        ui_cell(27 + co / 10, 16, ui_acc);
+    } else if (kit == 3) {                      /* BELLS: a bell, its lip wider */
+        for (y = 2; y < 26; y++) {
+            int32_t w = y < 4 ? 3 : y < 20 ? 6 + (y - 4) / 3 : 11 + (y - 20) * 2;
+            for (x = 27 - w; x <= 27 + w; x++) ui_cell(x, y, x == 27 - w || x == 27 + w || y == 25 ? UI_L : UI_D);
+        }
+        ui_cell(27, 27, UI_M), ui_cell(27, 28, UI_M);
+        ui_cell(27 + 9 + co / 32, 24, ui_acc);
+    } else {                                    /* DUNGEON: a drum head and its rings; TIMPANI: its bowl under it */
+        for (y = 0; y < (kit ? 28 : 22); y++)
+            for (x = 0; x < 54; x++) {
+                int32_t dx = x - 27, dy = (y - 9) * 2, d = dx * dx + dy * dy;
+                if (y > 9 && kit && dx * dx * 100 / (22 * 22) + (y - 9) * (y - 9) * 100 / (18 * 18) <= 100)
+                    ui_cell(x, y, UI_D);         /* (the kettle) */
+                if (d <= 22 * 22) ui_cell(x, y, d >= 20 * 20 ? UI_L : (d >= 11 * 11 && d < 13 * 13) ? UI_M : UI_D);
+            }
+        ui_cell(27 + co / 7, 9, ui_acc);
+    }
+}
+
 static void pic_phase(void)                     /* the bent waveform of WAVE at DCW (WAVE2: the next cycle, darker) */
 {
     const volatile int32_t *p = trk[sel].p[ENG_PHASE];
@@ -1142,13 +1295,13 @@ static void pic_pdenv(void)                     /* (V2) PHASE ENV: the two envel
     ui_text(PX0 + 124, PY0 + 96, trk[sel].pd_pe ? "PITCH ON" : "PITCH OFF", 1, trk[sel].pd_pe ? ui_acc : UI_M);
 }
 
-static void pic_source(void)                    /* the seven sources, the track's in the accent; LATCH */
+static void pic_source(void)                    /* the eight sources, the track's in the accent; LATCH */
 {
     int32_t i, e = (int32_t)sel_eng();
     ui_caption("SOURCE", 0);
     for (i = 0; i < (int32_t)NENG; i++) {
-        int32_t y = 44 + i * 16;
-        if (i == e) ui_rect(PX0, y - 3, 108, 14, UI_D);
+        int32_t y = 44 + i * 14;                /* (14 apart: DRUM, the 8th, above the knobs) */
+        if (i == e) ui_rect(PX0, y - 3, 108, 13, UI_D);
         ui_text(PX0 + 4, y, i == e ? ">" : " ", 1, ui_acc);
         ui_text(PX0 + 16, y, ENGINES[i]->name, 1, i == e ? ui_acc : UI_M);
     }
@@ -1207,28 +1360,53 @@ static uint32_t mx_e[NT];
 #define MXT_H 104
 #define MXT_DX 79
 #define MXT_DY 107
-static uint16_t mx_col(int32_t lv)              /* LEVEL 0 .. 127: UI_M .. UI_W */
+static uint16_t mx_col(int32_t lv)              /* LEVEL 0 .. 127: UI_M .. UI_W (the theme's ramp) */
 {
     int32_t a = clamp(lv, 0, 127);
-    return RGB(0x5e + (0xe8 - 0x5e) * a / 127, 0x5b + (0xe4 - 0x5b) * a / 127, 0x54 + (0xd8 - 0x54) * a / 127);
+    const uint8_t *p = ui_pal->ma, *q = ui_pal->mb;
+    return RGB(p[0] + (q[0] - p[0]) * a / 127, p[1] + (q[1] - p[1]) * a / 127, p[2] + (q[2] - p[2]) * a / 127);
 }
 static void ui_pic_draw(void);
+static int ui_meter_step(uint32_t t)            /* track t's meter, a frame: its part of the mix since the last (vis_tk: after LEVEL,
+                                                 * PAN, its filter, TAPE and DRIVE sends), up at once, down over ~0.3 s; 1 if the cells lit
+                                                 * moved (shared by MIXER 1's LEVEL and LEVELS) */
+{
+    uint32_t e, h;
+    e = vis_tk[t], vis_tk[t] = 0;
+    e = e > 65535u ? 65535u : trk_quiet >> t & 1u ? 0u : e;
+    mx_e[t] = e >= mx_e[t] ? e : mx_e[t] - (mx_e[t] + 5u) / 6u;
+    for (h = 0; h < 8u && mx_e[t] >= UI_METER_FROM[h]; h++)
+        ;
+    if (h == mx_h[t]) return 0;
+    mx_h[t] = (uint8_t)h;
+    return 1;
+}
+static void bp_meter_region(uint32_t t);        /* (brutalp.c: where a meter moved, BRUTAL's) */
+static void bp_dot_region(uint32_t col);        /* (.. and the LFO's dot) */
+static void bp_sys2_region(void);               /* (.. and SYSTEM 2's rows) */
 static void ui_mix_frame(int draw)              /* a frame of MIXER 1's LEVEL columns (draw: what moved, drawn) */
 {
-    static const uint8_t CELL[8] = {3, 8, 16, 32, 48, 72, 104, 150};   /* (a cell lit from: ~-38 .. -4 dB of full) */
-    uint32_t t, e, h;
-    for (t = 0; t < NT; t++) {
-        e = vis_pk[t] / 96u, vis_pk[t] = 0;
-        e = e > 256u ? 256u : e;
-        e = trk_quiet >> t & 1u ? 0u : e * (uint32_t)clamp(trk[t].level, 0, 127) / 127u;
-        mx_e[t] = e >= mx_e[t] ? e : mx_e[t] - (mx_e[t] + 5u) / 6u;
-        for (h = 0; h < 8u && mx_e[t] >= CELL[h]; h++)
-            ;
-        if (h != mx_h[t]) {
-            mx_h[t] = (uint8_t)h;
-            if (draw && t == sel) ui_region(MXT_X0 + 6, MXT_Y0 + 28, 63, 30, UI_K, ui_pic_draw);
+    uint32_t t;
+    for (t = 0; t < NT; t++)
+        if (ui_meter_step(t) && draw && t == sel) {
+            if (ui_th->bfin && ui_th->native()) bp_meter_region(t);
+            else ui_regionp(MXT_X0 + 6, MXT_Y0 + 28, 63, 30, UI_K, ui_th->pic);
         }
-    }
+}
+/* (V3.0) LEVELS: a track's column is two halves side by side, the LEVEL set on the left, the sound now on the right (this
+ * meter); a frame every UI_ANIM_MS redraws only the meters that moved */
+#define LV_X(t) (PX0 + (int32_t)(t) * 54 + 7)   /* the left half; the meter is LV_DX on, each LV_W wide */
+#define LV_DX 24
+#define LV_W 20
+#define LV_Y(j) (132 - (int32_t)(j) * 9)        /* segment j's top; 7 high */
+static void ui_levels_frame(int draw)
+{
+    uint32_t t;
+    for (t = 0; t < NT; t++)
+        if (ui_meter_step(t) && draw) {
+            if (ui_th->bfin && ui_th->native()) bp_meter_region(t);
+            else ui_regionp(LV_X(t) + LV_DX, LV_Y(7) - 1, LV_W, 9 * 8, UI_K, ui_th->pic);
+        }
 }
 /* (V2) MIXER 1: the whole page six tiles as the knobs' slabs (no slabs under them), LEVEL DELAY REVERB over TAPE
  * GRAIN DRIVE, the selected track's: the name, 8 segments, the value; the one SELECT picks outlined in the accent, its
@@ -1254,6 +1432,21 @@ static void pic_mix1(void)
         ui_3(s, ui_pc(v));
         if (dry) put_s(s, "FX0");
         ui_text(x + 6, y + 76, s, 2, dry ? ui_acc : fc);
+    }
+}
+static void pic_levels(void)                   /* (V3.0) LEVELS: each track's column in two halves: the LEVEL set (white, a muted
+                                                 * track's dim) and the sound now (the live meter, coloured by height) */
+{
+    int32_t t, j;
+    ui_caption("LEVELS", 0);
+    for (t = 0; t < (int32_t)NT; t++) {
+        int32_t f = (clamp(trk[t].level, 0, 127) * 8 + 63) / 127;
+        char lab[3] = {'T', (char)('1' + t), 0};
+        for (j = 0; j < 8; j++) {
+            ui_rect(LV_X(t), LV_Y(j), LV_W, 7, j >= f ? UI_D : trk_quiet >> t & 1u ? UI_M : UI_L);
+            ui_rect(LV_X(t) + LV_DX, LV_Y(j), LV_W, 7, j >= mx_h[t] ? UI_D : ui_meter_col(j));
+        }
+        ui_text(LV_X(t) + 14, 145, lab, 1, UI_L);
     }
 }
 static void pic_mix(void)                       /* FxTrack: the four tracks' columns, PAN, the filter's TYPE and POS */
@@ -1375,7 +1568,8 @@ static void pic_master(void)                    /* (V2) Master: the filter's cur
     }
 }
 static void pic_drive(void)                     /* (V2) Drive: a sine through it (AMOUNT, TYPE, TONE left out), the clean
-                                                 * one dim behind it; AMOUNT 0: "OFF" */
+                                                 * one dim behind it; AMOUNT 0: "OFF". (V3.0) A line under it says what is heard: the
+                                                 * tracks whose DRIVE send is up, or why nothing is (AMOUNT 0, MIX 0, no send up) */
 {
     static const int16_t SIN37[37] = {0, 5690, 11207, 16384, 21063, 25102, 28378, 30792, 32270, 32767, 32270, 30792,
                                       28378, 25102, 21063, 16384, 11207, 5690, 0, -5690, -11207, -16384, -21063, -25102,
@@ -1392,6 +1586,16 @@ static void pic_drive(void)                     /* (V2) Drive: a sine through it
         ui_rect(9 + i * 6, 98 - y * 40 / 32768, 3, 3, a ? UI_L : UI_M);
     }
     ui_rect(9, 99, 219, 1, UI_D);
+    {
+        char m[28] = "DRIVEN:", *e = m + 7;
+        int32_t k;
+        for (k = 0; k < (int32_t)NT; k++)
+            if (trk[k].drv > 0 && trk[k].fx > 0) *e++ = ' ', *e++ = 'T', *e++ = (char)('1' + k), *e = 0;
+        if (!a) put_s(m, "AMOUNT 0: NO DRIVE HEARD");
+        else if (clamp(dr_mix, 0, 127) == 0) put_s(m, "MIX 0: NO DRIVE HEARD");
+        else if (e == m + 7) put_s(m, "NO DRIVE SEND UP (MIXER 1)");
+        ui_text(9, 146, m, 1, e > m + 7 && a && dr_mix > 0 ? UI_L : UI_M);
+    }
 }
 
 static void pic_grid(void)                      /* Seq: the 64 steps of the track's pattern, 8 rows of 8 */
@@ -1441,7 +1645,7 @@ static void pic_grid(void)                      /* Seq: the 64 steps of the trac
     put_u(put_s(st, "STEPS "), (uint32_t)n);
     ui_text(148, 93, st, 1, UI_L);
     if (P->st[cur].note && P->st[cur].chord) {   /* the selected step's chord: a chord step's own, "CHORD Cm7" */
-        chord_name_tv(P->st[cur].chord & 15, (uint32_t)P->st[cur].note, st);
+        chord_name_tv(sel, P->st[cur].chord & 15, (uint32_t)P->st[cur].note, st);
         if (ui_len(st) <= 5) ui_text(196, 105, st, 1, ui_acc), ui_text(148, 105, "CHORD", 1, UI_M);
         else ui_text(148, 105, st, 1, ui_acc);
     } else if (!trk[sel].chord) ui_text(148, 105, "CHORD OFF", 1, UI_M);   /* (a note step: the track's chord mode) */
@@ -1507,31 +1711,31 @@ static void pic_sel(void)                       /* Scale: the keys (the scale's 
     char l[32], rg[12], *e;
     int32_t x;
     r = ch_last >= (int32_t)base && ch_last < (int32_t)base + 27 ? (uint32_t)ch_last :
-        base + (uint32_t)(clamp(sc_root, 0, 11) + 12 - (int32_t)(base % 12u)) % 12u;
+        base + (uint32_t)(sc_rt(sel) + 12 - (int32_t)(base % 12u)) % 12u;
     n = chord_notes(sel, r, ns);
     for (i = 0; i < n; i++)
         if (ns[i] >= base && ns[i] < base + 27u) lit |= 1u << (ns[i] - base);
-    e = put_s(put_s(l, SC_NOTE[clamp(sc_root, 0, 11)]), " ");
-    put_s(e, SC_NAME[clamp(sc_scale, 0, NSCALE - 1)]);
+    e = put_s(put_s(l, SC_NOTE[sc_rt(sel)]), " ");   /* (V3.0: SOLO: the selected track's own scale) */
+    put_s(e, SC_NAME[sc_st(sel)]);
     ui_note(put_s(ui_note(rg, base), "-"), base + 26u);   /* (the keys' range: "F3-G5") */
     ui_caption(l, rg);
     for (k = 0; k < 27u; k++)                   /* the white keys, then the black ones over them */
         if (WI[k % 12u] >= 0) {
             x = 12 + ((int32_t)(k / 12u) * 7 + WI[k % 12u]) * 27 / 2;
-            ui_rect(x, 42, 12, 72, lit >> k & 1u ? ui_acc : sc_in((int32_t)(base + k)) ? UI_L : UI_M);
+            ui_rect(x, 42, 12, 72, lit >> k & 1u ? ui_acc : sc_in_t(sel, (int32_t)(base + k)) ? UI_L : UI_M);
         }
     for (k = 0; k < 27u; k++)
         if (WI[k % 12u] < 0) {
             x = 12 + (((int32_t)(k / 12u) * 7 + WI[(k - 1u) % 12u] + 1) * 27 - 10) / 2;
             ui_rect(x, 42, 9, 43, UI_K);
-            ui_rect(x + 1, 42, 7, 42, lit >> k & 1u ? ui_acc : sc_in((int32_t)(base + k)) ? UI_M : UI_D);
+            ui_rect(x + 1, 42, 7, 42, lit >> k & 1u ? ui_acc : sc_in_t(sel, (int32_t)(base + k)) ? UI_M : UI_D);
         }
     chord_name(sel, r, l);
     x = ui_text(12, 124, l, 2, trk[sel].chord ? ui_acc : UI_M) + 8;
     if (!trk[sel].chord) put_s(l, "OFF: HOLD SEL");
     else {
-        for (i = 0, k = 1; i < n; i++) k &= (uint32_t)sc_in(ns[i]);   /* (all of them in the scale: IN KEY) */
-        put_s(put_s(put_u(l, n), n == 1u ? " NOTE" : " NOTES"), k && sc_scale > 0 ? " IN KEY" : "");
+        for (i = 0, k = 1; i < n; i++) k &= (uint32_t)sc_in_t(sel, ns[i]);   /* (all of them in the scale: IN KEY) */
+        put_s(put_s(put_u(l, n), n == 1u ? " NOTE" : " NOTES"), k && sc_st(sel) > 0 ? " IN KEY" : "");
     }
     if (x + 8 * ui_len(l) > 228) {              /* (a long name: the short of it) */
         if (trk[sel].chord) put_s(put_u(l, n), " NOTES");
@@ -1599,15 +1803,16 @@ static void pic_arp(void)                       /* Arp: what it holds, its steps
 }
 
 static uint32_t lfo_dot(void) { return (uint32_t)(((uint64_t)lfo_ph[sel] * 54u) >> 32); }   /* the dot's column */
-static int32_t lfo_row(uint32_t sh, uint32_t x)  /* the picture's SHAPE at column x (0..53, a cycle): its row */
+static int32_t lfo_val(uint32_t sh, uint32_t x)  /* the picture's SHAPE at column x (0..53, a cycle): its value (Q15) */
 {
     static const int16_t R[7] = {9000, -20000, 26000, -6000, 15000, -28000, 9000};   /* (RANDOM, DRIFT: an example) */
     int32_t v;
     if (sh == LS_RND) v = R[x / 9u];
     else if (sh == LS_DRIFT) v = lfo_shape(LS_DRIFT, (x % 9u) * 477218588u, R[x / 9u], R[x / 9u + 1u]);
     else v = lfo_shape(sh, x * 79536431u, 0, 0);   /* (2^32 / 54) */
-    return 15 - v * 11 / 32767;
+    return v;
 }
+static int32_t lfo_row(uint32_t sh, uint32_t x) { return 15 - lfo_val(sh, x) * 11 / 32767; }   /* .. its row */
 static void pic_lfo(void)                       /* Lfo: a cycle of SHAPE, the dot where the LFO is (at its rate), a
                                                  * cycle's time */
 {
@@ -1746,6 +1951,28 @@ static void pic_projects(void)                  /* Save: the slots A..D, used or
     }
 }
 
+static char *gs_tracks(char *s, uint32_t t0)    /* (V3.0) the tracks a generative slot switches on: "T1 T3", or "ALL OFF" */
+{
+    uint32_t t, n = 0;
+    for (t = 0; t < NT; t++)
+        if (gsl_rec[1u + 4u * t0 + t] & 1u) {
+            if (n++) s = put_s(s, " ");
+            s = put_u(put_s(s, "T"), t + 1u);
+        }
+    return n ? s : put_s(s, "ALL OFF");
+}
+static void pic_gensave(void)                   /* (V3.0) SAVE's GENERATE page: the generative slots A..D: the tracks each switches on, or EMPTY */
+{
+    int32_t i;
+    for (i = 0; i < 4; i++) {
+        char l[12], v[24];
+        put_s(l, "GEN A");
+        l[4] = (char)('A' + i);
+        if (gs_used((uint32_t)i)) gs_tracks(v, (uint32_t)i); else put_s(v, "EMPTY");
+        ui_row(i, i == (gs_slot & 3), l, v, gs_used((uint32_t)i) ? UI_L : UI_M);
+    }
+}
+
 /* System (halved): COLOUR's four swatches (the chosen one ringed), then a row a setting; SYSTEM 2: MIDI LEARN's links,
  * the newest first */
 static void sys_row(int32_t i, const char *l, const char *v)
@@ -1788,6 +2015,17 @@ static void sys2_cpu(void)                      /* SYSTEM 2's last row: CPU NOW,
     ui_text(PX0 + 6, 148, l, 1, UI_L);
     ui_text(PX0 + 210 - 8 * ui_len(r), 148, r, 1, UI_W);
 }
+static char *voices_text(char *s)               /* (V3.0) SYSTEM 2's VOICES row: the voices in use of NV ("VOICES 4/6": held, latched, releasing) */
+{
+    return put_u(put_s(put_u(put_s(s, "VOICES "), voices_used()), "/"), NV);
+}
+static void sys2_voices(void)                   /* (V3.0) the row over USB REC DROPS's (CPU's rows) */
+{
+    char l[16];
+    voices_text(l);
+    ui_rect(PX0, 110, 216, 15, UI_D);
+    ui_text(PX0 + 6, 114, l, 1, UI_L);
+}
 static uint32_t sys2_drops(void)                /* (rc9) the USB recording's dropouts since PEAK was set to 0 */
 {
     static uint32_t base, seen;
@@ -1811,13 +2049,14 @@ static void pic_sys2(void)
     ui_caption("MIDI LEARN: LINKS", v);
     sys2_cpu();
     sys2_usb();
+    sys2_voices();
     if (!n) { ui_text(120 - 4 * 8, 84, "NO LINKS", 1, UI_M); return; }
-    for (i = 0; i < 5 && i < n; i++) {
+    for (i = 0; i < 4 && i < n; i++) {         /* (V3.0: four links, the VOICES row under them) */
         int32_t y = 42 + i * 17;
         const uint8_t *L = set.lk[n - 1 - i];
         ui_rect(PX0, y, 216, 15, UI_D);
-        if (i == 4 && n > 5) {                  /* (more than five: how many more) */
-            put_s(put_u(put_s(v, "+"), (uint32_t)(n - 4)), " MORE");
+        if (i == 3 && n > 4) {                  /* (more than four: how many more) */
+            put_s(put_u(put_s(v, "+"), (uint32_t)(n - 3)), " MORE");
             ui_text(PX0 + 6, y + 4, v, 1, UI_M);
             break;
         }
@@ -1833,9 +2072,10 @@ static void pic_sys3(void)                      /* (V2) SYSTEM 3: LATCH, VELOCIT
     ui_caption("SOUNDS AND MIDI", 0);
     sys_row(0, "LATCH", set.latch & 1u ? "ALWAYS OFF" : "FROM SOUND");
     sys_row(1, "VELOCITY", set.latch & 2u ? "ON" : "OFF");
-    ui_text(PX0 + 6, 116, set.latch & 1u ? "A SOUND LOADED: LATCH OFF" : "A SOUND BRINGS ITS LATCH", 1, UI_M);
-    ui_text(PX0 + 6, 132, set.latch & 2u ? "MIDI NOTES: AS HARD AS" : "MIDI NOTES: ALL AT FULL", 1, UI_M);
-    ui_text(PX0 + 6, 144, set.latch & 2u ? "PLAYED (THE KEYS: FULL)" : "VOLUME (AS GR!MM 1.0)", 1, UI_M);
+    sys_row(2, "THEME", THEME_NAME[(set.latch >> 4 & 3u) % THEME_N]);   /* (V3.0) */
+    ui_text(PX0 + 6, 132, set.latch & 1u ? "A SOUND LOADED: LATCH OFF" : "A SOUND BRINGS ITS LATCH", 1, UI_M);
+    ui_text(PX0 + 6, 144, set.latch & 2u ? "MIDI NOTES: AS HARD AS" : "MIDI NOTES: ALL AT FULL", 1, UI_M);
+    ui_text(PX0 + 6, 156, set.latch & 2u ? "PLAYED (THE KEYS: FULL)" : "VOLUME (AS GR!MM 1.0)", 1, UI_M);
 }
 
 static void pic_notbuilt(void) { ui_text(120 - 4 * 13, 96, "NOT BUILT YET", 1, UI_M); }
@@ -1856,11 +2096,13 @@ static void ui_pic_draw(void)
         case ENG_VOICE: pic_voice(); return;
         case ENG_WHEEL: pic_wheel(); return;
         case ENG_PHYS: pic_phys(); return;
+        case ENG_DRUM: pic_drum(); return;
         default: pic_phase(); return;
         }
     case PG_SOURCE: pic_source(); return;
     case PG_ENV: pic_env(); return;
     case PG_MIX1: case PG_MIX2: pic_mix(); return;
+    case PG_LEVELS: pic_levels(); return;
     case PG_TAPE: pic_tape(); return;
     case PG_GRAIN: pic_grain(); return;
     case PG_DELAY: pic_delay(); return;
@@ -1876,6 +2118,7 @@ static void ui_pic_draw(void)
     case PG_PERFORM: pic_perform(); return;
     case PG_SOUNDS: pic_sounds(); return;
     case PG_PROJECTS: pic_projects(); return;
+    case PG_GENSAVE: pic_gensave(); return;
     case PG_SYSTEM: pic_system(); return;
     case PG_SYS2: pic_sys2(); return;
     case PG_SYS3: pic_sys3(); return;
@@ -1889,6 +2132,12 @@ static uint32_t ui_pic_key(void)
     uint32_t h = 2166136261u, k, t;
 #define UI_H(v) (h = (h ^ (uint32_t)(v)) * 16777619u)
     UI_H(page), UI_H(sel), UI_H(sel_eng()), UI_H(ge_freeze), UI_H(ui_acc), UI_H(mx_sq);
+    if (page == PG_HOME && ui_th->bfin == 2)    /* (MINIMAL's HOME: each track's first 16 steps, and the one playing) */
+        for (t = 0; t < NT; t++) {
+            const seq_pat_t *Pt = &seq[t].pat[clamp(seq[t].cur, 0, SEQ_NPAT - 1)];
+            UI_H(seq_on ? seq[t].pos : -1), UI_H(seq_steps(&seq[t]));
+            for (k = 0; k < 16u; k++) UI_H(Pt->st[k].note != 0);
+        }
     for (k = 0; k < 4u; k++) {
         volatile int32_t *p = knob_param(page, k);
         UI_H(p ? *p : -1);
@@ -1898,9 +2147,9 @@ static uint32_t ui_pic_key(void)
             UI_H(trk[t].drv), UI_H(trk[t].tap), UI_H(trk[t].vty), UI_H(trk[t].pd_ring), UI_H(trk[t].pd_noise), UI_H(trk[t].pd_wav), UI_H(trk[t].pd_dcw), UI_H(trk[t].pd_de), UI_H(trk[t].pd_dd), UI_H(trk[t].pd_pe),
             UI_H(trk[t].pd_pd), UI_H(trk[t].glide), UI_H(trk[t].fx), UI_H(trk[t].cut),   /* (rc9: HOME's CUT, DRY;
                                                  * MIXER 1's FX0) */
-            UI_H(trk[t].ftype), UI_H(trk[t].fpos);
+            UI_H(trk[t].ftype), UI_H(trk[t].fpos), UI_H(trk[t].chord);
     UI_H(trk[sel].fm_alg), UI_H(trk[sel].fm_fb), UI_H(fm_op), UI_H(trk[sel].p[ENG_FM][0]);
-    UI_H(trk[sel].latch), UI_H(trk[sel].chord), UI_H(trk[sel].ch_type), UI_H(trk[sel].ch_voice), UI_H(sc_root), UI_H(sc_scale);
+    UI_H(trk[sel].latch), UI_H(trk[sel].chord), UI_H(trk[sel].ch_type), UI_H(trk[sel].ch_voice), UI_H(sc_root), UI_H(sc_scale), UI_H(sc_mode), UI_H(trk[sel].sc_has), UI_H(trk[sel].sc_or), UI_H(trk[sel].sc_os);
     if (PAGES[page].btn == BTN_SEL) UI_H(ch_last), UI_H(ui_oct);
     UI_H(trk_quiet);
     if (page == PG_PERFORM) {                   /* (V2: GENERATE's tiles too) */
@@ -1919,6 +2168,8 @@ static uint32_t ui_pic_key(void)
     if (PAGES[page].btn == BTN_SAVE) {
         UI_H(sv_slot), UI_H(sv_type), UI_H(pj_slot), UI_H(slot_cur), UI_H(st_gen), UI_H(seq_recall);
         for (t = 0; t < 4u; t++) UI_H(slots[t][0]);
+        UI_H(gs_slot);                          /* (V3.0: GENERATE's slots: the SLOT, what each holds) */
+        for (t = 0; t < GSL_LEN; t++) UI_H(gsl_rec[t]);
     }
     if (page == PG_SOUND && sel_eng() == ENG_SAMPLE) {
         k = sp_slot(trk[sel].p[ENG_SAMPLE]);
@@ -2045,27 +2296,201 @@ static void bs_draw(uint32_t e)
             ui_rect(x, y, 3, 3, s == 2u ? UI_L : s == 1u || i % 3u == 0u ? UI_M : UI_D);
     }
 }
-#define BOOT_LINE "FM-1 / DEATHDREAM / V" APP_VER
-static const char *bt_note;                     /* the boot screen's last line, if not BOOT_LINE ("INSTALLING SAMPLES") */
+static const char *boot_line(char *b)           /* the intro's line (in b, 40 characters at most): "FM-1 / DEATHDREAM / V3.0": the version as far as the build's stamp (3.0-d1234 is "3.0"; the stamp is on the SYSTEM pages) */
+{
+    char *e = put_s(b, "FM-1 / DEATHDREAM / V");
+    const char *v = APP_VER;
+    for (; *v && *v != '-' && e < b + 38; v++) *e++ = *v;
+    *e = 0;
+    return b;
+}
+static const char *bt_note;                     /* the boot screen's last line, if not the version ("INSTALLING SAMPLES") */
 static int32_t bt_len(uint32_t x) { return DRIP[x] * (int32_t)bt_d / (int32_t)UI_BOOT_MS; }   /* a drip's cells now */
 static void ui_boot_draw(void)                  /* Boot: the stars, the eye, the bats, GR!MM, the drips */
 {
     int32_t x, y;
     bt_eye_t ey = bt_eye(bt_e);
-    bs_draw(bt_e);
+#ifdef DINGHY_HOST
+    if (!host_boot_plain)                       /* (tests/brutal_test.py: EYE's intro with the eye alone, to hold BRUTAL's eye against) */
+#endif
+        bs_draw(bt_e);
     ui_eye_tiny = ey.tiny;
     ui_eye(80 + ey.jx, 48 + ey.jy, ey.k, ey.dx, ey.dy);
     ui_eye_tiny = 0;
-    bat_draw(bt_e);
+#ifdef DINGHY_HOST
+    if (!host_boot_plain)
+#endif
+        bat_draw(bt_e);
     ui_text(120 - 12 * 5, 100, APP_NAME, 3, UI_L);
     for (y = 0; y < 10; y++)
         for (x = 0; x < 30; x++)
             if (!y || y <= bt_len((uint32_t)x)) ui_rect(60 + x * 4, 128 + y * 4, 4, 4, y ? ui_acc : UI_M);
-    ui_text(120 - 4 * ui_len(bt_note ? bt_note : BOOT_LINE), 210, bt_note ? bt_note : BOOT_LINE, 1, bt_note ? ui_acc : UI_M);
+    {
+        char vb[40];
+        const char *l = bt_note ? bt_note : boot_line(vb);
+        ui_text(120 - 4 * ui_len(l), 210, l, 1, bt_note ? ui_acc : UI_M);
+    }
 }
+/* ---- (V3.0) BRUTAL's boot: a concrete door (UI_BOOT_MS in all, 5.6 s; EYE's is the eye and the bats above). 0 .. 0.8 s two slabs slide in from the top and the
+ * bottom, faster and faster, and slam shut at the middle, a 2 px shake and a thin red seam where they meet; then EYE's eye opens in the seam (the seam is its eyelid:
+ * shut it is the seam, open it covers it), looks around and blinks with EYE's own motion, frame for frame (its clock starts at BD_EYE, 15 frames in, at EYE's half
+ * speed; so frame n of this is frame n - 15 of EYE's); 3.6 .. 4.6 s GR!MM is stamped onto the door (red a moment, then black), the version line under it; the eye shuts
+ * and the door slides open, top up, bottom down, on HOME already drawn behind it (the stamp goes down with the bottom slab). A frame is drawn only where it moved:
+ * a region each for a slab's edge, the eye, the stamp; the shake the whole screen. No bats, no stars, no drips; no buffer of its own */
+#define BD_SLAM 800u                            /* the slabs meet */
+#define BD_EYE 825u                             /* the eye's own time starts (15 x UI_ANIM_MS: its frames are EYE's) */
+#define BD_SHUT 4350u                           /* the eye half shuts, */
+#define BD_STAMP 3600u                          /* GR!MM is stamped, */
+#define BD_OPEN 4600u                           /* the door opens */
+typedef struct { int32_t yt, yb, sh, wm, wo, eye; bt_eye_t ey; } bd_t;   /* the top slab's edge and the bottom's, the shake, the stamp (0 none, 1 red, 2 black) and its
+                                                 * place, the eye there (and how it is) */
+static bd_t bd_at(uint32_t e)
+{
+    bd_t s;
+    int32_t x, f;
+    s.sh = e < BD_SLAM ? 0 : e < 855u ? 2 : e < 910u ? -2 : e < 965u ? 1 : 0;
+    if (e < BD_SLAM) f = (int32_t)(120u * e * e / (BD_SLAM * BD_SLAM)), s.yt = f, s.yb = 240 - f;
+    else if (e < BD_OPEN) s.yt = s.yb = 120;
+    else {
+        x = (int32_t)(e - BD_OPEN > 1000u ? 1000u : e - BD_OPEN);
+        f = 120 * x * x / 1000000;
+        s.yt = 120 - f, s.yb = 120 + f;
+    }
+    s.wm = e < BD_STAMP ? 0 : e < 3655u ? 1 : 2;
+    s.wo = s.yb - 120;
+    s.eye = e >= BD_EYE && e < BD_OPEN;
+    memset(&s.ey, 0, sizeof s.ey);              /* (the eye's pose: bd_frame) */
+    return s;
+}
+static int bd_same(bd_t a, bd_t b)
+{
+    return a.yt == b.yt && a.yb == b.yb && a.sh == b.sh && a.wm == b.wm && a.wo == b.wo && a.eye == b.eye && bt_eye_same(a.ey, b.ey);
+}
+static uint32_t bd_e, br_boot_run, br_boot_keep;   /* the time the scene is drawn at; the door is running; HOME is behind it: not to be cleared */
+static bd_t bd_last, bd_cur;                    /* what was drawn last; what is being drawn (the eye: the pose that is on the screen) */
+static uint32_t bd_bt;                          /* the eye's half-speed time of the last frame (EYE's bt_e) */
+static void bd_reveal(void)                     /* HOME as it is, as ui_update will draw it (the header, the tiles, the blocks): behind the door as it opens */
+{
+    uint32_t k;
+    ui_head_text();
+    br_head_draw();
+    br_home();
+    for (k = 0; k < 4u; k++) {
+        ui_slab_make(k, &ui_sl[k]);
+        ui_k = k;
+        br_knob_draw();
+    }
+}
+#define BD_H 120                                /* a slab's height: half the screen, so its outer edge is at the screen's edge when the door is shut */
+static void bd_slab(int32_t top)                /* a slab: the top one (rows 0 .. yt - 1, its closing edge the lower) or the bottom one (yb .. 239, its closing edge the upper): concrete, the faint
+                                                 * lines (the mockup's picture ground), a heavy closing edge (a 6 px black band, the darker concrete's 2 px line just inside it), the thin red
+                                                 * seam in the band's edge row (from the slam on: shut, the two bands are one, the red line in the middle), a 2 px dark line along the outer edge
+                                                 * where that is on the screen */
+{
+    bd_t *s = &bd_cur;
+    int32_t y0 = top ? 0 : s->yb, y1 = top ? s->yt : 240, y, e = top ? s->yt : s->yb;   /* e: the closing edge's row (the first past a top slab, the first of a bottom one) */
+    int32_t band = top ? e - 6 : e, line = top ? e - 8 : e + 6, outer = top ? e - BD_H : e + BD_H - 2;
+    if (y1 <= y0) return;
+    ui_rect(0, y0, 240, y1 - y0, BR_C1);
+    for (y = 10; y < 240; y += 11)
+        if (y >= y0 && y < y1 && (y < line || y >= line + 2) && (y < band || y >= band + 6)) ui_rect(0, y, 240, 1, BR_C2);
+    ui_rect(0, line, 240, 2, UI_M);
+    ui_rect(0, band, 240, 6, UI_K);
+    if (bd_e >= BD_SLAM) ui_rect(0, top ? e - 1 : e, 240, 1, ui_acc);
+    if (outer >= 0 && outer + 2 <= 240) ui_rect(0, outer, 240, 2, UI_M);
+}
+static void bd_eye_outline(int32_t x, int32_t y, int32_t k)   /* a 2 px black outline round the eye as ui_eye draws it at (x, y), lids k open: a row of cells at a time, 2 px wider each way and
+                                                 * 2 px higher and lower (the eye's own pixels are drawn over it, as they are) */
+{
+    int32_t r, c0, c1;
+    if (!ui_in(x - 2, y - 2, 84, 44)) return;
+    for (r = 0; r < 8; r++) {
+        int32_t d = r < 4 ? 3 - r : r - 4;
+        if (d > k) continue;
+        for (c0 = 0; EYE[r][c0] == '.'; c0++)
+            ;
+        for (c1 = 15; EYE[r][c1] == '.'; c1--)
+            ;
+        ui_rect(x + c0 * 5 - 2, y + r * 5 - 2, (c1 - c0 + 1) * 5 + 4, 9, UI_K);
+    }
+}
+static void bd_draw(void)                      /* the whole picture at bd_e, as far as the region being drawn reaches */
+{
+    bd_t s = bd_cur;
+    int32_t wx = 120 - br_len(&BRF24, APP_NAME, 1) / 2;
+    if (bd_e >= BD_OPEN) bd_reveal();
+    ui_dy = s.sh;                               /* (the shake: the door, not what is behind it) */
+    bd_slab(1);
+    bd_slab(0);
+    if (s.eye) {
+        bd_eye_outline(80 + s.ey.jx, 100 + s.ey.jy, s.ey.k);
+        ui_eye_tiny = s.ey.tiny;
+        ui_eye(80 + s.ey.jx, 100 + s.ey.jy, s.ey.k, s.ey.dx, s.ey.dy);
+        ui_eye_tiny = 0;
+        if (!s.ey.k) ui_rect(0, 119, 240, 2, ui_acc);   /* (shut: the seam all the way, over the lid and its outline) */
+    }
+    if (s.wm && ui_in(wx, 150 + s.wo, br_len(&BRF24, APP_NAME, 1), 22))
+        br_text(wx, 170 + s.wo - br_cap(&BRF24) - br_capy(&BRF24), APP_NAME, &BRF24, 1, s.wm == 1 ? ui_acc : UI_K);   /* (GR!MM stamped: red a moment, then black) */
+    if (s.wm && ui_in(0, 184 + s.wo, 240, 14)) {
+        char vb[40];
+        const char *l = bt_note ? bt_note : boot_line(vb);
+        br_tt(120 - br_tlen(&BRT12, l) / 2, 187 + s.wo - BRT12.capy, l, &BRT12, bt_note ? ui_acc : UI_K);
+    }
+    if (bt_note && !s.wm && ui_in(0, 110, 240, 16))   /* (the factory samples going in: said on the black) */
+        br_tt(120 - br_tlen(&BRT14, bt_note) / 2, 112 - BRT14.capy, bt_note, &BRT14, ui_acc);
+    ui_dy = 0;
+}
+static void bd_start(void)
+{
+    bd_e = 0, bd_last = bd_cur = bd_at(0), bd_bt = 0, br_boot_run = 1;
+    ui_region(0, 0, 240, 240, UI_K, bd_draw);
+}
+static void bd_frame(uint32_t e)                /* a frame at e: where it moved */
+{
+    bd_t a = bd_last, b = bd_at(e);
+    int32_t lo, hi;
+    bd_e = e;
+    if (b.eye) {                                /* the eye's pose, by EYE's own rule: it is drawn again when the pose a frame before it (EYE's e0 against the elapsed time, whole) is not the pose
+                                                 * then: so its frames, one-frame lag at the blink's start and all, are EYE's; shutting it: when it changes */
+        uint32_t eb = e - BD_EYE;
+        bt_eye_t now = bt_eye(eb / 2u);
+        if (e >= BD_SHUT) now = (bt_eye_t){e < 4430u ? 2 : 0, 0, 0, 0, 0, 0};
+        b.ey = !a.eye || (e >= BD_SHUT ? !bt_eye_same(a.ey, now) : !bt_eye_same(bt_eye(bd_bt), bt_eye(eb))) ? now : a.ey;
+        bd_bt = eb / 2u;
+    }
+    bd_cur = b;
+    if (bd_same(a, b)) return;
+    if (a.sh || b.sh) ui_region(0, 0, 240, 240, UI_K, bd_draw);
+    else {
+        if (a.yt != b.yt) {                     /* the top slab's edge: from where it was to where it is */
+            lo = (a.yt < b.yt ? a.yt : b.yt) - 10, hi = (a.yt < b.yt ? b.yt : a.yt) + 2;
+            ui_region(0, lo < 0 ? 0 : lo, 240, (hi > 240 ? 240 : hi) - (lo < 0 ? 0 : lo), UI_K, bd_draw);
+        }
+        if (a.yb != b.yb) {
+            lo = (a.yb < b.yb ? a.yb : b.yb) - 2, hi = (a.yb < b.yb ? b.yb : a.yb) + 10;
+            ui_region(0, lo < 0 ? 0 : lo, 240, (hi > 240 ? 240 : hi) - (lo < 0 ? 0 : lo), UI_K, bd_draw);
+        }
+        if (a.eye != b.eye || !bt_eye_same(a.ey, b.ey)) ui_region(66, 90, 108, 62, UI_K, bd_draw);   /* (the eye and its outline, wherever it jolts and trembles) */
+        if ((a.yt == BD_H) != (b.yt == BD_H)) ui_region(0, 0, 240, 3, UI_K, bd_draw), ui_region(0, 237, 240, 3, UI_K, bd_draw);   /* (the outer edges: on the screen when the door is shut) */
+        if (a.wm != b.wm || a.wo != b.wo) {     /* the stamp (and the line), where it was and is */
+            lo = 148 + (a.wo < b.wo ? a.wo : b.wo), hi = 198 + (a.wo < b.wo ? b.wo : a.wo);
+            ui_region(16, lo < 0 ? 0 : lo, 208, (hi > 240 ? 240 : hi) - (lo < 0 ? 0 : lo), UI_K, bd_draw);
+        }
+    }
+    bd_last = b;
+}
+static void bd_end(void)                        /* the door out: HOME alone (the first frame after the intro; ui_update draws it again as it goes on) */
+{
+    bd_e = UI_BOOT_MS, bd_cur = bd_at(UI_BOOT_MS);
+    ui_region(0, 0, 240, 240, UI_K, bd_draw);
+    br_boot_run = 0, br_boot_keep = 1;
+}
+#include "minimal.c"                          /* (V3.0) the MINIMAL theme, and its boot */
 static void ui_boot(void)
 {
     ui_boot_t = fm1_ms, bt_d = bt_e = 0;
+    if (ui_th->bfin == 1) { bd_start(); return; }
+    if (ui_th->bfin == 2) { mb_start(); return; }
     bs_init();
     ui_region(0, 0, 240, 240, UI_K, ui_boot_draw);
 }
@@ -2073,8 +2498,11 @@ static void ui_boot_frame(void)
 {
     static uint32_t t;
     uint32_t e = fm1_ms - ui_boot_t, e0 = bt_e, x, i, was = 0, now = 0;   /* (e0: the time last drawn) */
+    if (ui_th->bfin == 2 && fm1_ms - mb_td >= 33u) { mb_td = fm1_ms; mb_dots(e); }   /* (MINIMAL's dots: their own clock, 33 ms; its eye keeps EYE's grid) */
     if (fm1_ms - t < UI_ANIM_MS) return;
     t = fm1_ms;
+    if (ui_th->bfin == 1) { bd_frame(e); return; }
+    if (ui_th->bfin == 2) { mb_frame(e); return; }
     bt_e = e / 2u;                              /* (what each region shows: as at e; V2: at half speed) */
     if (!bt_eye_same(bt_eye(e0), bt_eye(e)))
         ui_region(72, 40, 96, 52, UI_K, ui_boot_draw);   /* (the eye, wherever it jolts and trembles) */
@@ -2095,34 +2523,59 @@ static void ui_boot_frame(void)
     if (now != was) ui_region(60, 132, 120, 36, UI_K, ui_boot_draw);   /* (a drip a cell longer) */
 }
 
+#include "brutalp.c"                          /* (V3.0) BRUTAL's pictures */
+static int ui_native_all(void) { return 1; }   /* (EYE: every picture is its own) */
+static const ui_theme_t UI_THEMES[] = {         /* (THEME 0, 1 ..: SYSTEM 3's knob; firmware/src/grimm.c sys_sync) */
+    {&UI_PAL_EYE, 24, 0, 240, 24, 141, 24, 216, 165, 72, 56, 0, 0, 0, 1, 1, 0, 0, ui_head_draw, ui_slab_draw, ui_pic_draw, ui_native_all},   /* EYE */
+    {&UI_PAL_BRUTAL, 29, 0, 240, 32, 160, 29, 211, 195, 42, 56, 0, 8, 3, 0, 0, 1, 1, br_head_draw, br_knob_draw, br_pic, br_native},   /* BRUTAL (the header: the top 29 rows: the bar's 3 + 26) */
+    {&UI_PAL_MINIMAL, 29, 0, 240, 32, 160, 29, 211, 195, 42, 59, 0, 8, 3, 0, 0, 2, 1, mn_head_draw, mn_knob_draw, mn_pic, mn_native},   /* MINIMAL (BRUTAL's frame: the header's rule at row 27) */
+};
+#define NTHEME (sizeof UI_THEMES / sizeof UI_THEMES[0])
+static void ui_theme_set(uint32_t i)            /* the theme i on (its palette; the accent: sys_sync, after it) */
+{
+    ui_th = &UI_THEMES[i < NTHEME ? i : 0];
+    ui_pal = ui_th->pal;
+}
 static void ui_update(int32_t oct)
 {
     static uint32_t shown_page = 0xFFFFFFFFu, pic_key, pic_t, stat_key, dot_shown, shown_acc;
+    static const ui_theme_t *shown_th;
     static int32_t shown_bat = -2;
     static char hb[12], hl[24], hr[12];
     uint32_t k, key, st;
     static uint32_t an_t;
-    int all = page != shown_page || ui_acc != shown_acc;   /* (a new COLOUR: everything again) */
+    static uint32_t shown_glow;
+    int all, nat;
+    if (!ui_th) ui_theme_set(0);
+    all = page != shown_page || ui_acc != shown_acc || ui_th != shown_th || (uint32_t)MN_GLOW != shown_glow;   /* (a new COLOUR, THEME, GLOW: everything again) */
     if (fm1_ms - ui_boot_t < UI_BOOT_MS) {      /* (the boot screen still) */
         ui_boot_frame();
         return;
     }
+    if (br_boot_run) bd_end();                  /* (BRUTAL's door: out, HOME behind it) */
     if (all) {
-        if (shown_page == 0xFFFFFFFFu)
-            lcd_fill(0, 0, 240, 240, UI_K);     /* (after the boot screen: all of it cleared once) */
-        else if (shown_page == PG_MIX1 && page != PG_MIX1)
-            lcd_fill(0, 165, 240, 75, UI_K);    /* (V2: MIXER 1's tiles where the slabs and their gaps come) */
-        shown_page = page, shown_acc = ui_acc;
+        if ((shown_page == 0xFFFFFFFFu && !br_boot_keep) || (ui_th != shown_th && shown_page != 0xFFFFFFFFu))
+            lcd_fill(0, 0, 240, 240, UI_K);     /* (after the boot screen, or a new theme: all of it cleared once; not after BRUTAL's door: HOME is there) */
+        else if (shown_page == PG_MIX1 && page != PG_MIX1) {
+            lcd_fill(0, ui_th->sy, 240, (int32_t)(240 - ui_th->sy), UI_K);   /* (V2: MIXER 1's tiles where the slabs and their gaps come) */
+            if (ui_th->py > ui_th->pyf) lcd_fill(0, ui_th->pyf, 240, (int32_t)(ui_th->py - ui_th->pyf), UI_K);   /* (V3.0: and where its page began above the picture's) */
+            if (ui_th->sy > ui_th->py + ui_th->ph) lcd_fill(0, ui_th->py + ui_th->ph, 240, (int32_t)(ui_th->sy - ui_th->py - ui_th->ph), UI_K);   /* (.. and the gap above the blocks) */
+        }
+        br_boot_keep = 0;
+        shown_page = page, shown_acc = ui_acc, shown_th = ui_th, shown_glow = (uint32_t)MN_GLOW;
         for (k = 0; k < 4u; k++) ui_slab_shown[k].lab[0] = '\x01';
         pic_key = ~ui_pic_key();
     }
     ui_head_text();
     if (all || !same(hb, ui_hb) || !same(hl, ui_hl) || !same(hr, ui_hr) || ui_bat != shown_bat) {
         put_s(hb, ui_hb), put_s(hl, ui_hl), put_s(hr, ui_hr), shown_bat = ui_bat;
-        ui_region(0, 0, 240, 24, UI_K, ui_head_draw);
+        ui_region(0, 0, 240, ui_th->hh, UI_K, ui_th->head);
     }
     ui_oct = oct;
-    if (page == PG_HOME && fm1_ms - an_t >= UI_ANIM_MS) {   /* HOME: a frame of its moving picture (what moved drawn,
+    nat = ui_th->native();                      /* (a picture the theme draws itself: at the screen's coordinates; EYE's in another's frame: moved) */
+    ui_dx = nat ? 0 : ui_th->dx, ui_dy = nat ? 0 : page == PG_MIX1 ? ui_th->dyf : ui_th->dy;
+    ey_watch(page == PG_HOME && ui_th->anim);
+    if (page == PG_HOME && ui_th->anim && fm1_ms - an_t >= UI_ANIM_MS) {   /* HOME: a frame of its moving picture (what moved drawn,
                                                  * unless all of it is about to be) */
         an_t = fm1_ms;
         ui_home_frame(!all);
@@ -2131,38 +2584,48 @@ static void ui_update(int32_t oct)
         an_t = fm1_ms;
         ui_mix_frame(!all);
     }
+    if (page == PG_LEVELS && fm1_ms - an_t >= UI_ANIM_MS) {   /* (V3.0) LEVELS: the four meters, the sounds now */
+        an_t = fm1_ms;
+        ui_levels_frame(!all);
+    }
     key = ui_pic_key();
     if (key != pic_key && (all || fm1_ms - pic_t >= UI_PIC_MS)) {
         pic_key = key;
         pic_t = fm1_ms;
         stat_key = 0xFFFFFFFFu;
         dot_shown = page == PG_LFO ? lfo_dot() : 0xFFFFFFFFu;
-        ui_region(0, 24, 240, page == PG_MIX1 ? 216 : 141, UI_K, ui_pic_draw);   /* (V2: MIXER 1, the whole page) */
+        ui_region(ui_th->px, page == PG_MIX1 ? ui_th->pyf : ui_th->py, ui_th->pw, page == PG_MIX1 ? ui_th->phf : ui_th->ph, UI_K, ui_th->pic);   /* (V2: MIXER 1, the whole page) */
     }
     if (page == PG_LFO && lfo_dot() != dot_shown) {   /* LFO: the dot moved: its two columns where it was, and where
                                                  * it is, drawn again */
-        if (dot_shown < 54u) ui_region(PX0 + (int32_t)dot_shown * 4, PY0, 8, 120, UI_K, ui_pic_draw);
+        if (dot_shown < 54u) {
+            if (ui_th->bfin && ui_th->native()) bp_dot_region(dot_shown);
+            else ui_regionp(PX0 + (int32_t)dot_shown * 4, PY0, 8, 120, UI_K, ui_th->pic);
+        }
         dot_shown = lfo_dot();
-        ui_region(PX0 + (int32_t)dot_shown * 4, PY0, 8, 120, UI_K, ui_pic_draw);
+        if (ui_th->bfin && ui_th->native()) bp_dot_region(dot_shown);
+        else ui_regionp(PX0 + (int32_t)dot_shown * 4, PY0, 8, 120, UI_K, ui_th->pic);
     }
     if (page == PG_SYS2) {                      /* SYSTEM 2's CPU row (every ~0.5 s) */
-        st = pct10(cpu_now) << 16 ^ pct10(cpu_peak) ^ sys2_drops() * 2654435761u;   /* (rc9: and USB's drops) */
+        st = pct10(cpu_now) << 16 ^ pct10(cpu_peak) ^ sys2_drops() * 2654435761u ^ voices_used() * 40503u;   /* (rc9: and USB's drops; V3.0: and the voices) */
 #ifdef GRIMM_LEVEL_TEST
         st ^= (uint32_t)lt_m * 2654435761u ^ (uint32_t)lt_g << 3 ^ (uint32_t)lt_in * 40503u ^ (uint32_t)lt_out << 11;
 #endif
         if (st != stat_key) {
             stat_key = st;
-            ui_region(PX0, 127, 216, 32, UI_K, ui_pic_draw);   /* (rc9: USB's row too) */
+            if (ui_th->bfin && ui_th->native()) bp_sys2_region();
+            else ui_regionp(PX0, 110, 216, 49, UI_K, ui_th->pic);   /* (rc9: USB's row too; V3.0: the VOICES row over it) */
         }
     }
+    ui_dx = ui_dy = 0;                          /* (the knob blocks, the header: the theme's own) */
     for (k = 0; k < 4u && page != PG_MIX1; k++) {   /* (V2: MIXER 1 none: its tiles) */
         ui_slab_make(k, &ui_sl[k]);
         if (!same(ui_sl[k].lab, ui_slab_shown[k].lab) || !same(ui_sl[k].val, ui_slab_shown[k].val) ||
             ui_sl[k].fill != ui_slab_shown[k].fill || ui_sl[k].acc != ui_slab_shown[k].acc ||
-            ui_sl[k].warn != ui_slab_shown[k].warn) {
+            ui_sl[k].warn != ui_slab_shown[k].warn || ui_sl[k].sel != ui_slab_shown[k].sel) {
             ui_slab_shown[k] = ui_sl[k];
             ui_k = k;
-            ui_region(3 + (int32_t)k * 59, 165, 56, 72, UI_K, ui_slab_draw);
+            ui_region(3 + (int32_t)k * 59, ui_th->sy, ui_th->kw, ui_th->sh, UI_K, ui_th->slab);
         }
     }
 }

@@ -2,7 +2,7 @@
 # Copyright (C) 2026 GR!MM
 """The stress test's script (tests/stress.sh): host.c's script lines, and the times firmware/src/stress_check.c checks that
 everything let go has stopped. Eight rounds: every source on every track (round r: track t plays source (r + t) mod 8),
-each track's chord mode, CHORD TYPE, VOICING and LATCH at random, SCALE off or set; then a burst of playing: white and
+each track's chord mode, CHORD TYPE, VOICING and LATCH at random, SCALE off or set, MIX or SOLO with an own scale each (OFF a third of the time: a track free of the scale) (V3.0); then a burst of playing: white and
 black keys fast, held and let go, chords of keys, MIDI notes in (doubled note-ons too), the lowest and the highest
 octave, every page, knobs, PRESETS, the hold combos (SAVE + keys: slots; EDIT + OCT: undo / redo; SEL held; ARP held;
 FX + F3; SEQ + SELECT; HOME held), SAVE's pages' actions, PLAY and REC (live and step recording; the arp's notes
@@ -93,6 +93,9 @@ def setup(r):
     page(SEL)                                   # SCALE: ROOT, SCALE (OFF half of the time)
     turn(K1, -20); turn(K1, rnd.randrange(12))
     turn(K2, -20); turn(K2, 0 if rnd.random() < 0.4 else rnd.randrange(1, 14))
+    turn(K4, -3)                                # (V3.0) SCALE's MODE: MIX or SOLO (SOLO half of the time)
+    if rnd.random() < 0.5:
+        turn(K4, 1)
     for i in range(4):
         track(i)
         source_page()                           # SOURCE: the round's source, LATCH
@@ -108,6 +111,9 @@ def setup(r):
             tap(EDIT)
             for k in (K1, K2, K3, K4):
                 turn(k, rnd.randint(-40, 40))
+        page(SEL)                               # (V3.0) SCALE page
+        turn(K1, -20); turn(K1, rnd.randrange(12))   # (KNOB 1-2: the main ROOT / SCALE in MIX, this track's own in SOLO)
+        turn(K2, -20); turn(K2, 0 if rnd.random() < 0.3 else rnd.randrange(1, 14))
         page(SEL, 2)                            # CHORD: CHORD TYPE, VOICING; chord mode on or off (SEL held)
         turn(K1, -20); turn(K1, rnd.randrange(11))
         turn(K2, -20); turn(K2, rnd.randrange(5))
@@ -133,7 +139,7 @@ def setup(r):
 
 
 def combo():
-    b = rnd.choice([SAVE, EDIT, SEL, ARP, GLO, GLO, FX, SEQ, HOME])
+    b = rnd.choice([SAVE, EDIT, SEL, ARP, GLO, GLO, FX, FX, SEQ, HOME])
     at(10, f"down {b}")
     if b == GLO:                                # mutes, solos (white keys 1..4, 5..8)
         for _ in range(rnd.randint(1, 3)):
@@ -164,11 +170,21 @@ def combo():
             return
         for k in tk:
             set_keys(keys & ~(1 << k), rnd.randint(10, 1500))
-    elif b == SEQ:                              # the track's STEPS; the tools (white keys 1..8)
+        if rnd.random() < 0.25:                 # (V3.0) FX LOCK: FX + OCT-, FX let go, any keys (the FX layer's, the rest play nothing), OCT-, OCT+ (nothing), then HOME unlocks
+            tap(OCTD, rnd.randint(20, 150))
+            at(rnd.randint(20, 300), f"up {b}")
+            for _ in range(rnd.randint(1, 5)):
+                k = rnd.randrange(27)
+                set_keys(keys | 1 << k, rnd.randint(20, 300))
+                set_keys(keys & ~(1 << k), rnd.randint(20, 300))
+            tap(rnd.choice([OCTD, OCTU]), 40)
+            tap(HOME)
+            return
+    elif b == SEQ:                              # the track's STEPS; the tools (white keys 1..8), CLICK (F#3)
         if rnd.random() < 0.4:
             turn(SELECT, rnd.randint(-8, 8), 50)
         for _ in range(rnd.randint(1, 3)):
-            k = rnd.choice(WK)
+            k = rnd.choice(WK + [1])
             set_keys(keys | 1 << k, rnd.randint(20, 120))
             set_keys(keys & ~(1 << k), rnd.randint(20, 120))
     else:                                       # SEL: chord mode; ARP: the arp; HOME: SYSTEM (held 0.7 s); keys
@@ -228,6 +244,8 @@ def burst(ms):
             turn(K1, rnd.randint(-5, 5)); turn(K4, rnd.choice([-3, 1, 2])); tap(OCTU)
             tap(SAVE)
             turn(K1, rnd.randint(-3, 3)); turn(K4, rnd.choice([-3, 1, 2, 3])); tap(OCTU)
+            tap(SAVE)                           # (V3.0) the GENERATE page: SLOT, ACTION (LOAD, SAVE, ERASE), OCT+ (the flash write inside the fade, while tracks generate too)
+            turn(K1, rnd.randint(-3, 3)); turn(K4, rnd.choice([-3, 1, 2])); tap(OCTU); tap(OCTU, 30)
             tap(OCTD)
         elif x < 0.905:                         # SEL held on SEQ's pages: the knobs lock the step; OCT-: cleared
             page(SEQ, rnd.choice([1, 2]))
@@ -306,6 +324,12 @@ for i in range(4):
     page(SEL, 2)
     turn(K2, rnd.randrange(5))
     at(25, f"down {SEL}"); at(700, f"up {SEL}")
+page(SEL)                                       # (V3.0: MODE SOLO, T1 and T2 with an own scale of their own: saved, come back from)
+turn(K4, 1)
+for i in range(2):
+    track(i)
+    turn(K1, -20); turn(K1, rnd.randrange(12))
+    turn(K2, -20); turn(K2, rnd.randrange(1, 14))
 track(0)                                        # T1's TRACK: a filter, FX 150 % (back at power-on)
 track_page()
 turn(K2, -67); turn(K3, 50); turn(K4, 50)
@@ -326,6 +350,12 @@ at(3000, "keys 0")
 page(HOME)                                      # slot A saved (SAVE held + C4), B too
 at(20, f"down {SAVE}"); set_keys(1 << 7, 40); set_keys(0, 40); set_keys(1 << 9, 40); set_keys(0, 40); at(40, f"up {SAVE}")
 at(200, "keys 0")
+at(20, f"down {FX}"); tap(OCTD, 60); at(100, f"up {FX}")   # (V3.0) FX LOCK: FX + OCT-, FX let go; the FX layer's keys and the rest, OCT- and OCT+ (nothing); HOME unlocks
+for k in (0, 1, 2, 3, 5, 8, 10, 13, 17, 21, 24):
+    set_keys(1 << k, 60); set_keys(0, 60)
+tap(OCTU, 40); tap(OCTD, 40); tap(HOME)
+for act in (1, 1, 0, 2, 0):                     # (V3.0) the GENERATE page: SAVE x3, a slot, ACTION SAVE (twice: asks again, writes), LOAD, ERASE, LOAD (empty), then back
+    tap(SAVE); tap(SAVE); tap(SAVE); turn(K1, -9); turn(K1, act); turn(K4, -9); turn(K4, act); tap(OCTU, 60); tap(OCTD, 60)
 checks.append(f"{t} upgrade")                   # version 5's project and slots, come back from
 for i in range(4):                              # (every track LATCH OFF: the autosave waits for silence)
     track(i)

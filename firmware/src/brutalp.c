@@ -86,7 +86,7 @@ static void bp_val(int32_t x, int32_t yb, const char *s, int32_t avail, uint16_t
 }
 static void bp_caps(int32_t x, int32_t y, const char *s, uint16_t c) { bp_tt(x, y, s, &BRT12, c); }   /* a small label */
 
-/* ---- SOURCE: the seven sources as tiles (the track's selected), LATCH, TYPE (VOICE), GLIDE */
+/* ---- SOURCE: the eight sources as tiles (the track's selected); under them TYPE (VOICE), LATCH, GLIDE */
 static void bp_source(void)
 {
     int32_t i, e = (int32_t)sel_eng();
@@ -96,14 +96,13 @@ static void bp_source(void)
         bp_box(x, y, 57, 51, BP_TILE(i), i == e);
         bp_val(x + 28, y + 33, SRC_CODE[i], 52, i == e ? ui_acc : BP_INK, 2);
     }
-    bp_box(177, 54, 57, 51, trk[sel].latch ? ui_acc : BP_C2, 0);
-    bp_caps(183, 60, "LATCH", trk[sel].latch ? BP_ON : BP_INK);
-    bp_val(183, 98, trk[sel].latch ? "ON" : "OFF", 46, trk[sel].latch ? BP_ON : BP_INK, 0);
     bp_r(0, 109, 234, 51, BP_C3);
     if (e == ENG_VOICE) {                       /* (VOICE's TYPE: one singer, or a choir a note) */
         bp_caps(10, 119, "TYPE", BP_INK);
-        bp_val(10, 148, VT_NAME[clamp(trk[sel].vty, 0, NVT - 1)], 120, trk[sel].vty ? ui_acc : BP_INK, 0);
+        bp_val(10, 148, VT_NAME[clamp(trk[sel].vty, 0, NVT - 1)], 106, trk[sel].vty ? ui_acc : BP_INK, 0);
     }
+    bp_caps(124, 119, "LATCH", BP_INK);         /* (DRUM, the 8th tile, took LATCH's place: LATCH comes down here) */
+    bp_val(124, 148, trk[sel].latch ? "ON" : "OFF", 52, trk[sel].latch ? ui_acc : BP_INK, 0);
     bp_caps(224 - 6 * 5, 119, "GLIDE", BP_INK);
     if (trk[sel].glide) ui_time(g, 10u * pow2_q16(clamp(trk[sel].glide, 0, 127) * 12)); else put_s(g, "OFF");
     bp_ttr(224, 134, g, &BRT14, BP_INK);
@@ -795,6 +794,46 @@ static void bp_ell(int32_t cx, int32_t cy, int32_t rx, int32_t ry, uint16_t c)  
         bp_r(cx - xh, cy + dy, 2 * xh + 1, 1, c);
     }
 }
+static void bp_drum(void)                       /* DRUM: the kit's instrument (a drum head, a timpani's bowl, a gong in its frame, a bell), the block where it is struck (COLOR: towards the rim) */
+{
+    const volatile int32_t *p = trk[sel].p[ENG_DRUM];
+    int32_t kit = clamp(p[0], 0, DK_NKIT - 1), co = clamp(p[3], 0, 127), i, b = BP_MIN ? 6 : 11;
+    char r[16];
+    drum_text(p, 1, r);
+    bp_ground(1);
+    bp_head(DK_KIT_NAME[kit], r, UI_M);
+    if (kit == 2) {                             /* GONGS: a disc hung in its frame */
+        bp_r(30, 52, 174, BP_MIN ? 2 : 6, BP_INK);
+        bp_r(30, 52, BP_MIN ? 2 : 6, 92, BP_INK), bp_r(BP_MIN ? 202 : 198, 52, BP_MIN ? 2 : 6, 92, BP_INK);
+        bp_r(116, 58, 2, 10, UI_M);
+        bp_ell(117, 102, 36, 34, BP_INK);
+        bp_ell(117, 102, BP_MIN ? 34 : 31, BP_MIN ? 32 : 29, BP_MIN ? UI_K : BP_C3);
+        bp_ell(117, 102, 8, 8, BP_MIN ? UI_M : BP_INK);
+        bp_r(117 + co * 24 / 127 - b / 2, 102 - b / 2, b, b, ui_acc);
+    } else if (kit == 3) {                      /* BELLS: a bell, its lip wider */
+        for (i = 0; i < 70; i++) {
+            int32_t w = i < 8 ? 10 : i < 54 ? 20 + (i - 8) / 3 : 35 + (i - 54) * 2;
+            if (BP_MIN) bp_r(117 - w, 54 + i, 1, 1, UI_M), bp_r(117 + w, 54 + i, 1, 1, UI_M);
+            else bp_r(117 - w, 54 + i, 2 * w + 1, 1, i == 69 ? BP_INK : BP_C3), bp_r(117 - w, 54 + i, 2, 1, BP_INK), bp_r(116 + w, 54 + i, 2, 1, BP_INK);
+        }
+        if (BP_MIN) bp_r(50, 123, 135, 1, UI_M), bp_r(117 - 10, 54, 21, 1, UI_M);
+        bp_r(115, 126, 5, 10, UI_M);
+        bp_r(117 + 30 + co * 16 / 127 - b / 2, 116 - b / 2, b, b, ui_acc);
+    } else {                                    /* DUNGEON: a drum head and its rings; TIMPANI: its bowl under it */
+        if (kit)                                /* (TIMPANI: the kettle, a half ellipse under the head) */
+            for (i = 0; i < 56; i++) {
+                int32_t w = 88 * br_isqrt((56 * 56 - i * i) * 256) / (56 * 16);
+                if (BP_MIN) bp_r(117 - w, 80 + i, 1, 1, UI_M), bp_r(117 + w, 80 + i, 1, 1, UI_M);
+                else bp_r(117 - w, 80 + i, 2 * w + 1, 1, BP_INK);
+            }
+        bp_ell(117, 80, 92, 30, BP_MIN ? UI_M : BP_INK);
+        bp_ell(117, 80, BP_MIN ? 90 : 85, BP_MIN ? 28 : 25, BP_MIN ? UI_K : BP_C3);
+        bp_ell(117, 80, 50, 16, UI_M);
+        bp_ell(117, 80, BP_MIN ? 49 : 45, BP_MIN ? 15 : 12, BP_MIN ? UI_K : BP_C3);
+        bp_r(117 + co * 70 / 127 - b / 2, 80 - b / 2, b, b, ui_acc);
+    }
+}
+
 static void bp_phys(void)                       /* the model's body: a string (and the sympathetic ones), a bar on two cords, a drum head; the red block where it is struck or bowed */
 {
     const volatile int32_t *p = trk[sel].p[ENG_PHYS];
@@ -1076,6 +1115,7 @@ static void br_pic(void)
         case ENG_VOICE: bp_voice(); return;
         case ENG_WHEEL: bp_wheel(); return;
         case ENG_PHYS: bp_phys(); return;
+        case ENG_DRUM: bp_drum(); return;
         default: bp_phase(); return;
         }
     default: ui_pic_draw();

@@ -80,6 +80,8 @@ typedef struct {
     volatile int32_t pd_de, pd_dd, pd_pe, pd_pd;   /* (V2) PHASE ENV: DCW ENV (0 .. 127), its DECAY, PITCH ENV (-64 .. 63
                                                  * semitones), its DECAY (0 .. 127: 10 ms .. ~9.7 s, as ENV's DECAY) */
     volatile int32_t glide;                     /* (V2) SOURCE's GLIDE: 0 off, 1 .. 127 (~10 ms .. 2.5 s; vc_gl) */
+    volatile int32_t sc_has, sc_or, sc_os;      /* (V3.0) SCALE page's MODE SOLO: the track's own ROOT, SCALE (sc_has 0: none yet: the main's are used; saved as the code 0, or
+                                                 * 1 + ROOT x 14 + SCALE in spare bits: store.c own_pk) */
 } track_t;
 #define TRK_DEF {ENG_VA, {{0, 10, 90, 30}, {0, 64, 64, 20}, {0, 0, 127, 0}, {0, 12, 64, 10}, {4, 0, 40, 0}, {0, 64, 80, 64}, {0, 0, 60, 0}, {0, 24, 64, 64}}, 100, 0, 100, 0, 64, 0, \
                  {22, 85, 127, 89}, 0, 0, 0, 0, 0, 4, 1, 50, 64, 0, 0, 0, 127, 0, 100, 0, 0, {{0}}}
@@ -316,6 +318,8 @@ static int32_t env_tick(voice_t *v)
 #define VB 256u
 static void ctl_hook(void);                     /* grimm.c: a control block's notes (the main loop's asks, the
                                                  * sequencer), before the voices */
+static uint32_t vr_frame;                    /* audio: the frame of the block the control step being run starts at (click.c: a click starts as a
+                                                 * note does) */
 static uint32_t voices_render(int32_t (*tb)[VB], uint32_t n)
 {
     uint32_t b, i, k, used = 0, envd = 0;
@@ -325,6 +329,7 @@ static uint32_t voices_render(int32_t (*tb)[VB], uint32_t n)
     for (b = 0; b < n; b += CTL, vblock++) {
         wq = (wow_a | wow_b) ? wow_a + (wow_b - wow_a) * (int32_t)b / (int32_t)n : 0;   /* (V2: WOW's bend, a control
                                                  * step's; Q8) */
+        vr_frame = b;
         ctl_hook();
         for (k = 0; k < NV; k++)                /* nothing sounds and nothing is asked for: nothing to do */
             if (vc[k].stage != ST_OFF || vc[k].amp || vc[k].req != vc[k].seen) break;

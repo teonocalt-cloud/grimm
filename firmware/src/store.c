@@ -186,11 +186,16 @@ static volatile int32_t slot_cur;               /* the slot in use (the last sav
 static uint32_t st_crc(const uint8_t *p, uint32_t n) { return ~smp_crc(0xFFFFFFFFu, p, n); }
 static uint32_t st_rd32(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static void st_wr32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v, p[1] = (uint8_t)(v >> 8), p[2] = (uint8_t)(v >> 16), p[3] = (uint8_t)(v >> 24); }
+static void fg_begin(void);                     /* (grimm.c: V3.0: the output faded out and held at zeros while the flash works, not silent: fg_end lets it in again) */
+static void fg_end(void);
 static int st_write(uint32_t s, const uint8_t *img)   /* sector s := img (4 KiB) */
 {
+    int rc;
     st_gen++;
-    if (save_flash_erase(s)) return -2;
-    return save_flash_write(s, 0, img, 4096u) ? -3 : 0;
+    fg_begin();
+    rc = save_flash_erase(s) ? -2 : save_flash_write(s, 0, img, 4096u) ? -3 : 0;
+    fg_end();
+    return rc;
 }
 
 /* a track's CHORD in a byte (0: OFF, SCALE, CLOSE: as a save from before it): ON 0x80, VOICING << 4, CHORD TYPE */
@@ -233,7 +238,56 @@ static void uk_fm(const uint8_t *q, uint32_t t) /* (q 0 or none in it: the track
     if (!q || !(q[0] & 0x80u)) { fm_builtin(t, trk[t].p[ENG_FM][0]); return; }
     trk[t].fm_alg = q[0] & 31u, trk[t].fm_fb = q[1] & 7u;
     for (i = 0; i < 6u; i++)
-        for (k = 0; k < 5u; k++) trk[t].fmo[i][k] = clamp(q[2u + i * 5u + k], 0, k == FO_RATIO ? 31 : 99);
+        for (k = 0; k < 5u; k++) trk[t].fmo[i][k] = clamp(k == FO_RATIO ? q[2u + i * 5u + k] : q[2u + i * 5u + k] & 127u, 0, k == FO_RATIO ? 31 : 99);   /* (V3.0: bit 7 of a value is gen_pk's, not the value's) */
+}
+/* (V3.0) a track's own ROOT and SCALE (SCALE page's MODE SOLO) as a code N: 0 none, else 1 + ROOT x 14 + SCALE (1 .. 168), 8 bits in bits no reader looks at (the records
+ * keep their sizes, the versions their numbers): N's bits 0-1 in byte 0 bits 5-6 of the track's FM patch (uk_fm masks it with 31), bits 2-6 in its byte 1 bits 3-7 (masked
+ * with 7), bit 7 in byte 46 bit 3 of the track's 52 (ARP's OCTAVES read with & 7, the TAPE send from bits 5-6). Written after pk_fm, in a project and a slot only (a sound's
+ * patch stays as it was); a save before has 0 there: none. A project from before the FM patches has none to read: none */
+static void own_pk(uint8_t *tq, uint8_t *fq, uint32_t t)
+{
+    uint32_t n = trk[t].sc_has ? 1u + (uint32_t)clamp(trk[t].sc_or, 0, 11) * 14u + (uint32_t)clamp(trk[t].sc_os, 0, NSCALE - 1) : 0u;
+    fq[0] = (uint8_t)((fq[0] & ~0x60u) | (n & 3u) << 5);
+    fq[1] = (uint8_t)((fq[1] & 7u) | (n >> 2 & 31u) << 3);
+    tq[46] = (uint8_t)((tq[46] & ~8u) | (n >> 7 & 1u) << 3);
+}
+static void own_uk(const uint8_t *tq, const uint8_t *fq, uint32_t t)   /* (tq, fq 0: none saved) */
+{
+    uint32_t n = tq && fq && (fq[0] & 0x80u) ? (fq[0] >> 5 & 3u) | (uint32_t)(fq[1] >> 3 & 31u) << 2 | (uint32_t)(tq[46] >> 3 & 1u) << 7 : 0u;
+    if (n < 1u || n > 168u) trk[t].sc_has = trk[t].sc_or = trk[t].sc_os = 0;
+    else trk[t].sc_has = 1, trk[t].sc_or = (int32_t)((n - 1u) / 14u), trk[t].sc_os = (int32_t)((n - 1u) % 14u);
+}
+
+/* (V3.0) a track's GENERATE (on, MODE, OCTAVE, RANGE) as one byte, in the bit 7 of eight bytes of its FM patch (the FINE, LEVEL, ATTACK and DECAY of operators 1 and 2: their values stop at 99, the
+ * bit is never part of one; the other bits of the byte are the value's). The byte: on (bit 0) | MODE 0 .. 2 (bits 1-2) | OCTAVE + 3, 0 .. 6 (bits 3-5) | RANGE - 1, 0 .. 2 (bits 6-7), XOR 0x58 (OCTAVE 0,
+ * RANGE 2: the defaults), so a save from before it, with 0 there, loads as all off, DRIFT, OCTAVE 0, RANGE 2. Written after pk_fm in a project and a slot only (a sound's patch stays as it was); the
+ * readers mask the bit (uk_fm). The records keep their sizes, the versions their numbers; undo and the editor's project object carry it with the patch. Slots A..D do NOT carry it (they did in V3.0-d97f1:
+ * written 0 now, ignored on recall; SAVE's GENERATE page keeps GENERATE apart: gs_save). A project from before the FM patches has none to read: the defaults */
+#define GEN_CODE0 0x58u
+static const uint8_t GX_POS[8] = {3, 4, 5, 6, 8, 9, 10, 11};
+static uint32_t gen_code(uint32_t t)            /* track t's GENERATE as one byte: on | MODE << 1 | (OCTAVE + 3) << 3 | (RANGE - 1) << 6 (the generative slots keep it as it is) */
+{
+    return (gen_on >> t & 1u) | (uint32_t)clamp(gen_md[t], 0, 2) << 1 | (uint32_t)(clamp(gen_oc[t], -3, 3) + 3) << 3 | (uint32_t)(clamp(gen_rg[t], 1, 3) - 1) << 6;
+}
+static void gen_set(uint32_t t, uint32_t c)     /* .. and back: a value past its range (a broken save) is the default */
+{
+    uint32_t md = c >> 1 & 3u, oc = c >> 3 & 7u, rg = c >> 6 & 3u;
+    gen_md[t] = (uint8_t)(md > 2u ? 0u : md);
+    gen_oc[t] = (int8_t)(oc > 6u ? 0 : (int32_t)oc - 3);
+    gen_rg[t] = (uint8_t)(rg > 2u ? 2u : rg + 1u);
+    gen_on = (gen_on & ~(1u << t)) | (c & 1u) << t;             /* (on last: a track loaded with GENERATE on starts as if switched on by hand: gen.c's tick sees the bit) */
+}
+static void gen_pk(uint8_t *fq, uint32_t t)
+{
+    uint32_t g = gen_code(t) ^ GEN_CODE0, i;
+    for (i = 0; i < 8u; i++) fq[GX_POS[i]] = (uint8_t)((fq[GX_POS[i]] & 127u) | (g >> i & 1u) << 7);
+}
+static void gen_uk(const uint8_t *fq, uint32_t t)   /* (fq 0: none saved) */
+{
+    uint32_t g = 0, i;
+    if (fq && (fq[0] & 0x80u))
+        for (i = 0; i < 8u; i++) g |= (uint32_t)(fq[GX_POS[i]] >> 7 & 1u) << i;
+    gen_set(t, g ^ GEN_CODE0);
 }
 
 /* ---- the sounds */
@@ -409,7 +463,7 @@ static uint32_t cat_len(uint32_t c)
 /* (V2) a track's newer settings in the spare bits of its 52 bytes (their values never use them; every save before
  * has 0 there: all off, as before): bit 7 of bytes 1 .. 30, 33 .. 36, 38 .. 42, 47 .. 49; bits 3 .. 6 of byte 25
  * (PHASE's WAVE, 0 .. 7), 4 .. 6 of byte 26 (its WAVE2, 0 .. 8). In order: PHASE's RING, NOISE; GLIDE (7); LINE 2's WAVE (4), DCW (7); PHASE ENV's DCW ENV, DECAY,
- * PITCH ENV (two's complement), DECAY (7 each): 48 of the 49 */
+ * PITCH ENV (two's complement), DECAY (7 each): 48 of the 49 (the last, byte 26's bit 6: a V3.0 dev build kept SCALE's TRACK OUT there, gone: written 0, read and dropped) */
 static const uint16_t XB_POS[49] = {
     1 << 3 | 7, 2 << 3 | 7, 3 << 3 | 7, 4 << 3 | 7, 5 << 3 | 7, 6 << 3 | 7, 7 << 3 | 7, 8 << 3 | 7, 9 << 3 | 7, 10 << 3 | 7,
     11 << 3 | 7, 12 << 3 | 7, 13 << 3 | 7, 14 << 3 | 7, 15 << 3 | 7, 16 << 3 | 7, 17 << 3 | 7, 18 << 3 | 7, 19 << 3 | 7,
@@ -508,6 +562,8 @@ static const uint8_t *uk_track(const uint8_t *q0, uint32_t t, int isr, uint32_t 
         trk[t].pd_dd = (int32_t)xb_get(q, &at, 7);
         trk[t].pd_pe = (int32_t)xb_get(q, &at, 7), trk[t].pd_pe = trk[t].pd_pe >= 64 ? trk[t].pd_pe - 128 : trk[t].pd_pe;
         trk[t].pd_pd = (int32_t)xb_get(q, &at, 7);
+        (void)xb_get(q, &at, 1);                /* (the last spare bit, byte 26's bit 6: a V3.0 dev build's save may have it set (SCALE's TRACK OUT, gone): taken out and dropped,
+                                                 * so PHASE's knob in that byte reads as saved) */
     }
     for (e = 0; e < PK_ENG; e++)                /* (rc9: every value loaded within its knob's range: a broken save
                                                  * can't put one past it) */
@@ -606,22 +662,36 @@ static const uint8_t *uk_lock(const uint8_t *q, uint32_t t, uint32_t lk)   /* (l
 /* ---- the working project: tracks, effects, tempo, the slot in use, sequences (WORK_PK) */
 static volatile int32_t *const PK_FX[16] = {&tf_wow, &tf_sat, &tf_tone, &tf_hiss, &ge_size, &ge_dens, &ge_scat, &ge_mix,
                                             &dl_time, &dl_fb, &dl_wear, &dl_mix, &rv_size, &rv_damp, &rv_mix, &rv_pre};
+static void pk_song(uint8_t *q)                 /* the song's SONG_PK bytes: a step a byte (its slot or END, its REPEATS - 1 << 3),
+                                                 * MODE, the mutes and solos, 2 spare (also the editor's object "song") */
+{
+    uint32_t k;
+    for (k = 0; k < SONG_N; k++)
+        q[k] = (uint8_t)(clamp(song_pat[k], 0, SONG_END) | (clamp(song_rep[k], 1, 16) - 1) << 3);
+    q[16] = (uint8_t)clamp(song_mode, 0, NSONGMODE - 1);
+    q[17] = (uint8_t)((trk_mute & 15u) | (trk_solo & 15u) << 4), q[18] = q[19] = 0;
+}
+static void uk_chain(const uint8_t *q)          /* the chain (16 bytes) back */
+{
+    uint32_t k;
+    for (k = 0; k < SONG_N; k++) song_pat[k] = clamp(q[k] & 7u, 0, SONG_END), song_rep[k] = (q[k] >> 3 & 15u) + 1u;
+}
 static void pk_work(uint8_t *q)
 {
+    uint8_t *w0 = q;
     uint32_t t, k;
     for (t = 0; t < NT; t++) q = pk_track(q, t);
     for (k = 0; k < 16u; k++) *q++ = (uint8_t)clamp(*PK_FX[k], 0, 127);
     q[0] = (uint8_t)clamp(seq_bpm, 20, 300), q[1] = (uint8_t)(clamp(seq_bpm, 20, 300) >> 8);
     q[2] = (uint8_t)(clamp(slot_cur, 0, 3) | clamp(sc_root, 0, 11) << 4);   /* (and SCALE's ROOT, */
-    q[3] = (uint8_t)((sel & 3u) | (uint32_t)clamp(sc_scale, 0, NSCALE - 1) << 4);   /* the track selected, SCALE) */
+    q[3] = (uint8_t)((sel & 3u) | (sc_mode != 0) << 2 | (uint32_t)clamp(sc_scale, 0, NSCALE - 1) << 4);   /* the track selected, (V3.0) MODE in bit 2, SCALE) */
     q += 4;
     for (t = 0; t < NT; t++) q = pk_seq(q, t);
     for (t = 0; t < NT; t++) q = pk_lock(q, t);
-    for (k = 0; k < SONG_N; k++)                /* the song: a step a byte (its slot or END, its REPEATS - 1 << 3), */
-        q[k] = (uint8_t)(clamp(song_pat[k], 0, SONG_END) | (clamp(song_rep[k], 1, 16) - 1) << 3);
-    q[16] = (uint8_t)clamp(song_mode, 0, NSONGMODE - 1);   /* MODE, */
-    q[17] = (uint8_t)((trk_mute & 15u) | (trk_solo & 15u) << 4), q[18] = q[19] = 0;   /* the mutes and solos */
+    pk_song(q);                                 /* the song, the mutes and solos */
     for (t = 0; t < NT; t++) pk_fm(q + SONG_PK + t * FM_PK, t);   /* the FM patches */
+    for (t = 0; t < NT; t++) own_pk(w0 + t * TRK_PK, q + SONG_PK + t * FM_PK, t);   /* (V3.0: the tracks' own SCALEs, in spare bits of both) */
+    for (t = 0; t < NT; t++) gen_pk(q + SONG_PK + t * FM_PK, t);   /* (V3.0: GENERATE, in spare bits of the FM patches) */
     q += SONG_PK + FM_ALL;                      /* (V2) MASTER, DRIVE */
     q[0] = (uint8_t)clamp(mf_cut, 0, 127), q[1] = (uint8_t)clamp(mf_res, 0, 127);
     q[2] = (uint8_t)clamp(mf_type, 0, NFTYPE - 1), q[3] = (uint8_t)clamp(mf_pos, 0, NMPOS - 1);
@@ -635,18 +705,21 @@ static void uk_work(const uint8_t *q, uint32_t f, const uint16_t *vs)   /* (f: U
 {
     uint32_t t, k, tn = vs[1], sg = vs[2], sq = vs[3], lk = vs[4], fm = vs[5], fx = vs[6];
     int globals = (f & UW_GLOBALS) != 0;
+    const uint8_t *w0 = q;
     for (t = 0; t < NT; t++) q = uk_track(q, t, 0, tn);
     if (globals) {
         for (k = 0; k < 16u; k++) *PK_FX[k] = clamp(q[k], 0, 127);   /* (rc9: within the knobs' range) */
         seq_bpm = clamp(q[16] | q[17] << 8, 20, 300);
         slot_cur = q[18] & 3u;
         sel = q[19] & 3u;
-        sc_root = clamp(q[18] >> 4, 0, 11), sc_scale = clamp(q[19] >> 4, 0, NSCALE - 1);
+        sc_root = clamp(q[18] >> 4, 0, 11), sc_scale = clamp(q[19] >> 4, 0, NSCALE - 1), sc_mode = q[19] >> 2 & 1u;   /* (V3.0: MODE: bit 2 of the selected track's byte; saved before: 0, MIX) */
     }
     q += 20;
     for (t = 0; t < NT; t++) q = uk_seq(q, t, sq);
     for (t = 0; t < NT; t++) q = uk_lock(q, t, lk);
     for (t = 0; t < NT; t++) uk_fm(fm ? q + sg + t * FM_PK : 0, t);   /* (saved before them: the PATCH as built) */
+    for (t = 0; t < NT; t++) own_uk(fm && tn > 46u ? w0 + t * tn : 0, fm ? q + sg + t * FM_PK : 0, t);   /* (V3.0: the tracks' own SCALEs; before the FM patches: none) */
+    for (t = 0; t < NT; t++) gen_uk(fm ? q + sg + t * FM_PK : 0, t);   /* (V3.0: GENERATE; before the FM patches: all off, the defaults) */
     if (globals) {                              /* (V2) MASTER, DRIVE; saved before them: MASTER open, DRIVE off */
         const uint8_t *x = q + sg + fm;
         mf_cut = fx ? clamp(x[0], 0, 127) : 127, mf_res = fx ? clamp(x[1], 0, 127) : 0;
@@ -655,8 +728,7 @@ static void uk_work(const uint8_t *q, uint32_t f, const uint16_t *vs)   /* (f: U
         dr_tone = fx ? clamp(x[6], 0, 127) : 127, dr_mix = fx ? clamp(x[7], 0, 127) : 127;
     }
     if (!sg) return;                            /* (saved before the song: as it is) */
-    if (f & UW_CHAIN)
-        for (k = 0; k < SONG_N; k++) song_pat[k] = clamp(q[k] & 7u, 0, SONG_END), song_rep[k] = (q[k] >> 3 & 15u) + 1u;
+    if (f & UW_CHAIN) uk_chain(q);
     if (globals) {
         song_mode = clamp(q[16], 0, NSONGMODE - 1);
         trk_mute = q[17] & 15u, trk_solo = q[17] >> 4 & 15u;
@@ -664,6 +736,7 @@ static void uk_work(const uint8_t *q, uint32_t f, const uint16_t *vs)   /* (f: U
 }
 static void pk_slot(uint8_t *q)                 /* the four tracks, their sequences and locks into a slot (used) */
 {
+    uint8_t *s0 = q;
     uint32_t t;
     q[0] = 1, q[1] = q[2] = q[3] = 0;
     q += 4;
@@ -671,15 +744,18 @@ static void pk_slot(uint8_t *q)                 /* the four tracks, their sequen
     for (t = 0; t < NT; t++) q = pk_seq(q, t);
     for (t = 0; t < NT; t++) q = pk_lock(q, t);
     for (t = 0; t < NT; t++) pk_fm(q + t * FM_PK, t);   /* (its FM patches: SLOT_PK on) */
+    for (t = 0; t < NT; t++) own_pk(s0 + 4 + t * TRK_PK, q + t * FM_PK, t);   /* (V3.0: the tracks' own SCALEs) */
 }
 static void uk_slot(const uint8_t *q, int isr)
 {
+    const uint8_t *s0 = q;
     uint32_t t;
     q += 4;
     for (t = 0; t < NT; t++) q = uk_track(q, t, isr, TRK_PK);
     for (t = 0; t < NT; t++) q = uk_seq(q, t, SEQ_PK);
     for (t = 0; t < NT; t++) q = uk_lock(q, t, LOCK_PK);
     for (t = 0; t < NT; t++) uk_fm(q + t * FM_PK, t);
+    for (t = 0; t < NT; t++) own_uk(s0 + 4 + t * TRK_PK, q + t * FM_PK, t);   /* (V3.0: the tracks' own SCALEs; a slot made before: none) */
 }
 
 /* ---- the objects: WORK and SLOTS, each in a pair of sectors, the newer copy good */
@@ -773,7 +849,16 @@ static int sls_write(uint32_t i)                /* sector i as the slots are now
     if (st_write(3u + i, st_img)) return -1;
     return sls_ok(i) ? 0 : -2;                  /* (read back: as written) */
 }
-static int slots_save(void)                     /* the slots changed, their sectors (an upgrade: sector 5 first, then
+static int slots_save_(void);
+static int slots_save(void)                     /* (V3.0: one flash window for all its sectors) */
+{
+    int rc;
+    fg_begin();
+    rc = slots_save_();
+    fg_end();
+    return rc;
+}
+static int slots_save_(void)                    /* the slots changed, their sectors (an upgrade: sector 5 first, then
                                                  * the old copies' older, then their newer): 0 ok */
 {
     static const uint8_t ORD[2][SLS_N] = {{2, 1, 0}, {2, 0, 1}};   /* (the old newest in sector 3 + 0, or + 1) */
@@ -790,9 +875,14 @@ static int slots_save(void)                     /* the slots changed, their sect
 static int autosave(void)                       /* the working project and the slots, each if it changed: 0 ok */
 {
     int rc;
+    uint32_t due;
     pk_work(st_img + OBJ_HDR);
-    if ((rc = obj_save(OBJ_WORK, WORK_PK)) != 0) return rc;
-    return slot_dirty ? slots_save() : 0;
+    due = !obj_gen[OBJ_WORK] || st_crc(st_img + OBJ_HDR, WORK_PK) != obj_crc[OBJ_WORK] || slot_dirty;
+    if (due) fg_begin();                        /* (V3.0: one flash window for the project and the slots) */
+    rc = obj_save(OBJ_WORK, WORK_PK);
+    if (!rc && slot_dirty) rc = slots_save();
+    if (due) fg_end();
+    return rc;
 }
 static int autosave_due(void)                   /* the working project or the slots changed since saved (no flash) */
 {
@@ -910,12 +1000,16 @@ static void project_new(void)                   /* NEW: the four tracks' power-o
         trk[t].ftype = T0.ftype, trk[t].fpos = T0.fpos, trk[t].glide = T0.glide, trk[t].vty = T0.vty;
         trk[t].pd_ring = T0.pd_ring, trk[t].pd_noise = T0.pd_noise, trk[t].pd_wav = T0.pd_wav, trk[t].pd_dcw = T0.pd_dcw;
         trk[t].pd_de = T0.pd_de, trk[t].pd_dd = T0.pd_dd, trk[t].pd_pe = T0.pd_pe, trk[t].pd_pd = T0.pd_pd;
+        trk[t].sc_has = trk[t].sc_or = trk[t].sc_os = 0;   /* (and no own SCALE) */
         fm_builtin(t, T0.p[ENG_FM][0]);
         if (trk[t].eng != T0.eng) {
             trk[t].eng = T0.eng;
             nq_put(NQ_RESTART, t, 0);
         }
     }
+    sc_mode = 0;                                /* (V3.0: SCALE's MODE: MIX) */
+    for (t = 0; t < NT; t++) gen_md[t] = 0, gen_oc[t] = 0, gen_rg[t] = 2;   /* (V3.0: GENERATE all off, DRIFT, OCTAVE 0, RANGE 2) */
+    gen_on = 0;
     trk_mute = trk_solo = 0;                    /* (rc9: no track left muted or soloed) */
     seq_clear();
 }

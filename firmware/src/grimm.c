@@ -36,7 +36,9 @@
  *              (the scale's triad on the note: in key), MIN .. CLUSTER; VOICING: CLOSE, OPEN, SPREAD, +OCT, DROP); held:
  *              the track's chord mode on / off, as SEL is let go (no page change; a knob turned meanwhile: not): a key (a
  *              MIDI note, a note step) plays its chord (scale.c); a step recorded in chord mode keeps its chord (a chord
- *              step, in the accent); SEQ's pages, SEL held: the knobs lock the selected step's sound (the source's four;
+ *              step, in the accent); (V3.0) KNOB 4, MODE: MIX (every track follows the main ROOT / SCALE) or SOLO (every
+ *              track its own (a track free of the scale: SOLO, its SCALE OFF, chord mode off): KNOB 1-2 show and set the selected track's own, scale.c sc_rt / sc_st; saved with the project only, each
+ *              track's own as a code in spare bits of its FM patch and its byte 46: store.c own_pk); SEQ's pages, SEL held: the knobs lock the selected step's sound (the source's four;
  *              a mark in the grid), + OCT-: its locks cleared; (V2) SEL held + OCT+, any page: the track's LATCH
  *              on / off
  *   GLO        SONG (the chain: up to 16 steps, each a slot A..D and its REPEATS, or END; SECTION, PATTERN, REPEATS,
@@ -151,11 +153,17 @@ static int32_t tbuf[NT][VB], dbus[VB], rbus[VB], gbus[VB], vbus[VB];   /* the tr
 static uint32_t xb_used;                        /* audio: bit 0 the DRIVE bus fed this block (a send up, or coming
                                                  * down) */
 #include "master.c"                             /* GR!MM V2: MASTER (a filter on the whole sound), DRIVE (and a limiter) */
+#include "click.c"                              /* GR!MM V3.0: the metronome (SEQ held + F#3), added to the mix before the output stage */
 static volatile uint32_t trk_mute, trk_solo;    /* main loop: GLO held + white keys 1..4, 5..8 (bit t: track t) */
 enum { PF_REV, PF_ECHO, PF_TAPE, PF_BACK, PF_FDOWN, PF_FUP, PF_STUT, NPF };   /* the FX layer's tricks: G3 .. F4 */
 static volatile uint32_t pf_held;               /* main loop: bit PF_: its key held (FX held + it; perform.c) */
+static volatile uint32_t fx_lock;               /* (V3.0) FX + OCT-: the FX layer locked open, as if FX were held, till HOME; not saved (power-on: unlocked) */
 static void perform_render(int32_t *out, uint32_t n, uint32_t pb);
 static volatile uint32_t trk_quiet;             /* audio: the tracks silent (muted, or another soloed: mute_watch) */
+static volatile uint32_t vis_tk_on;              /* main loop: a meter is on screen (LEVELS, MIXER 1): trk_meter works; else it does nothing */
+static volatile uint32_t vis_tk[NT];               /* audio: (V3.0) each track's part of the mix, its peak since the main loop last took it
+                                                 * (Q15 of the mix, 32767 = full scale before MASTER): after its LEVEL and PAN, its filter,
+                                                 * its TAPE send, with its DRIVE send's driven sound added (LEVELS' meter, ui.c) */
 static volatile uint32_t vis_pk[NT], vis_lr[2]; /* audio: each track's peak (before LEVEL), the output's left and right,
                                                  * the highest since the main loop last took them (HOME's moving
                                                  * picture, ui.c; every 16th frame looked at) */
@@ -296,11 +304,70 @@ static int32_t fx_send(uint32_t t, int32_t s)   /* a send (0..127) times FX (0..
 {
     return s * 258 * clamp(trk[t].fx, 0, 200) / 100;
 }
-static void mix_xb(uint32_t t, const int32_t *x, const int32_t *g, int32_t a, int32_t b, uint32_t n)   /* (V2) x into
+#ifndef TK_STRIDE
+#define TK_STRIDE 8u                            /* (every 8th frame looked at: at most ~2 dB under a sharp peak, tests/levels_test.py) */
+#endif
+static uint32_t tk_dv[NT];                      /* audio: this block's peak of track t's driven DRIVE send (Q15 of the mix), when
+                                                 * trk_meter could not add it sample by sample (POS POST) */
+#ifdef DINGHY_HOST
+static uint32_t host_tk_hold[NT], host_mix_hold, host_out_hold;   /* (tests: the meter's readings, the mix and the output's
+                                                 * peaks, the highest since the probe last took them) */
+#endif
+static int32_t trk_dsend(uint32_t ty, int32_t G, int32_t LV, int32_t RG, int32_t x, int32_t gs)   /* (V3.0) what the DRIVE page makes of
+                                                 * the track's sample x sent at gain gs (Q15): drive_send's curve, the page's TYPE,
+                                                 * AMOUNT (G, LV: its gain, its level matching) and MIX (RG, the return), as the mix
+                                                 * gets it (Q15 of the mix; no TONE) */
+{
+    int32_t v = clamp(mulq15w(x, gs) >> PB, -131071, 131071), y = (v * G) >> 8;
+    return (((dr_shape(ty, y) * LV) >> 12) * RG) >> 15;
+}
+static void trk_drive(uint32_t t, const int32_t *x, int32_t gs, uint32_t n)   /* (V3.0) the DRIVE send's driven sound alone (a peak, in
+                                                 * tk_dv): where its input is not the dry sound's */
+{
+    uint32_t ty = (uint32_t)clamp(dr_type, 0, NDTYPE - 1), k, pk = 0, a;
+    int32_t G, LV, RG, w;
+    if (!vis_tk_on) return;
+    G = dr_gain(ty, clamp(dr_amt, 0, 127)), LV = dr_level(ty, clamp(dr_amt, 0, 127)), RG = dr_return();
+    for (k = 0; k < n; k += TK_STRIDE) {
+        w = trk_dsend(ty, G, LV, RG, x[k], gs);
+        a = (uint32_t)(w < 0 ? -w : w);
+        if (a > pk) pk = a;
+    }
+    if (pk > tk_dv[t]) tk_dv[t] = pk;
+}
+static void trk_meter(uint32_t t, const int32_t *x, uint32_t n, int32_t g0, int32_t g1, int32_t gs)   /* (V3.0) track t's part of the
+                                                 * mix: x through its two gains (LEVEL, PAN), with its DRIVE send's driven sound
+                                                 * (gain gs, 0: none; added sample by sample, signed, as the mix gets them), the
+                                                 * peak of every TK_STRIDE-th frame */
+{
+    uint32_t ty = (uint32_t)clamp(dr_type, 0, NDTYPE - 1), pk = 0, a, k;
+    int32_t G, LV, RG;
+    if (!vis_tk_on) return;
+    G = gs ? dr_gain(ty, clamp(dr_amt, 0, 127)) : 0, LV = gs ? dr_level(ty, clamp(dr_amt, 0, 127)) : 0, RG = gs ? dr_return() : 0;
+    for (k = 0; k < n; k += TK_STRIDE) {
+        int32_t l = mulq15w(x[k], g0) >> PB, r = mulq15w(x[k], g1) >> PB;
+        if (gs) {
+            int32_t w = trk_dsend(ty, G, LV, RG, x[k], gs);
+            l += w, r += w;
+        }
+        a = (uint32_t)(l < 0 ? -l : l);
+        if (a > pk) pk = a;
+        a = (uint32_t)(r < 0 ? -r : r);
+        if (a > pk) pk = a;
+    }
+    pk += tk_dv[t], tk_dv[t] = 0;
+    if (pk > vis_tk[t]) vis_tk[t] = pk;
+#ifdef DINGHY_HOST
+    if (pk > host_tk_hold[t]) host_tk_hold[t] = pk;
+#endif
+}
+static void mix_xb(uint32_t t, const int32_t *x, const int32_t *g, int32_t a, int32_t b, uint32_t n, int tk)   /* (V2) x into
                                                  * the DRIVE send's bus, its gain x a, x b / TF_PX1 (POS's share) */
 {
-    if (g[5] | mix_g[t][5])
+    if (g[5] | mix_g[t][5]) {
         mix_add(vbus, 1u, x, (mix_g[t][5] * a) >> 8, (g[5] * b) >> 8, n);
+        if (tk) trk_drive(t, x, (g[5] * b) >> 8, n);   /* (V3.0: POS POST: what it makes of it, for the meter) */
+    }
 }
 static void mix_tracks(int32_t *out, uint32_t used, uint32_t n)   /* the sounding tracks into out and the buses (LEVEL,
                                                  * PAN and the sends as the LFO moves them, lfo.c; the sends times
@@ -319,8 +386,8 @@ static void mix_tracks(int32_t *out, uint32_t used, uint32_t n)   /* the soundin
                                                  * after LEVEL (ECHO THROW, REV THROW held: full) */
         g[3] = mulq15(lv, pf_held >> PF_REV & 1u ? 127 * 258 : fx_send(t, lfo_move(t, LD_REV, clamp(trk[t].rev, 0, 127), 127)));
         g[4] = mulq15(lv, fx_send(t, lfo_move(t, LD_GRAIN, clamp(trk[t].grn, 0, 127), 127)));
-        g[5] = trk[t].drv > 0 ? mulq15(lv, fx_send(t, clamp(trk[t].drv, 0, 127))) : 0;   /* (V2: DRIVE's send; 0:
-                                                 * none, nothing done) */
+        g[5] = trk[t].drv > 0 && dr_on() ? mulq15(lv, fx_send(t, clamp(trk[t].drv, 0, 127))) : 0;   /* (V2: DRIVE's send; 0:
+                                                 * none, nothing done; V3.0: the DRIVE page at AMOUNT 0 or MIX 0: none either) */
         if ((used >> t & 1u) && (g[5] | mix_g[t][5]) && !(xb_used & 1u)) {   /* (the bus cleared as it is first fed
                                                  * this block) */
             int32_t i;
@@ -335,27 +402,29 @@ static void mix_tracks(int32_t *out, uint32_t used, uint32_t n)   /* the soundin
             int32_t *bus[3] = {dbus, rbus, gbus};
             if (px0 == TF_PX1 && px1 == TF_PX1) {
                 for (k = 0; k < 3u; k++) mix_add(bus[k], 1u, x, mix_g[t][2u + k], g[2u + k], n);
-                mix_xb(t, x, g, TF_PX1, TF_PX1, n);
+                mix_xb(t, x, g, TF_PX1, TF_PX1, n, 1);
                 trk_filter(t, x, n);
             } else {
                 for (k = 0; k < 3u; k++)
                     mix_add(bus[k], 1u, x, (mix_g[t][2u + k] * px0) >> 8, (g[2u + k] * px1) >> 8, n);
-                mix_xb(t, x, g, px0, px1, n);
+                mix_xb(t, x, g, px0, px1, n, 1);
                 trk_filter(t, x, n);
                 for (k = 0; k < 3u; k++)
                     mix_add(bus[k], 1u, x, (mix_g[t][2u + k] * (TF_PX1 - px0)) >> 8, (g[2u + k] * (TF_PX1 - px1)) >> 8, n);
-                mix_xb(t, x, g, TF_PX1 - px0, TF_PX1 - px1, n);
+                mix_xb(t, x, g, TF_PX1 - px0, TF_PX1 - px1, n, 1);
             }
             mix_add(out, 2u, x, mix_g[t][0], g[0], n);
             mix_add(out + 1, 2u, x, mix_g[t][1], g[1], n);
             trk_peak(t, x, n);
+            trk_meter(t, x, n, g[0], g[1], 0);   /* (V3.0: the dry; the send's driven peak added from tk_dv) */
         } else {
             if (used >> t & 1u) trk_filter(t, x, n);
             else tf_on[t] = 0;                  /* (silent: from bypassed when it sounds again) */
             if (used >> t & 1u) {
                 trk_peak(t, x, n);
+                trk_meter(t, x, n, g[0], g[1], g[5]);   /* (V3.0: x is also the send's input) */
                 mix_add5(out, x, mix_g[t], g, n);
-                mix_xb(t, x, g, TF_PX1, TF_PX1, n);   /* (V2: DRIVE's send) */
+                mix_xb(t, x, g, TF_PX1, TF_PX1, n, 0);   /* (V2: DRIVE's send; the meter has it already) */
             }
         }
         for (k = 0; k < 6u; k++) mix_g[t][k] = g[k];
@@ -449,6 +518,46 @@ static void out_usb16(const int32_t *o, int32_t *u, uint32_t n)   /* (V2) n of t
     }
 }
 
+/* ---- (V3.0) the output's level and the fade around the flash's stalls. A flash erase (~17 ms) and a page program (~2 ms) stop the audio (the interrupts are off, the code
+ * runs from the flash that is busy): the DMA's two halves (5.8 ms each) run dry and play stale audio: a pop. So (1) every block's peak after the whole chain (the effects,
+ * MASTER, DRIVE, the limiter) is measured: out_loud_t, when it last reached -60 dBFS (OUTQ_Q15: 33 of the 16-bit USB copy's 32767, whose full scale is the app's ceiling,
+ * OUT_FS); the saves wait for it quiet 1 s (save_gate); (2) around a flash window that is not silent (fg_begin / fg_end) the output is faded out over one block, held at
+ * zeros (fd_zero blocks: the DMA's halves both zero, so a stall replays silence) and faded in over one block after: linear, no step (the gain moves one step a sample from
+ * and to 1), measured BEFORE the fade (the muted output does not count as quiet) */
+#define OUTQ_Q15 33u
+static volatile uint32_t out_loud_t = 0xFFFE0000u;   /* audio: fm1_ms when a block's peak last reached OUTQ_Q15 (at power-on: long ago) */
+static volatile uint32_t fd_req;                /* main loop: 1 = the output muted for a flash window */
+static volatile uint32_t fd_zero;               /* audio: the blocks of zeros since the fade out (2: both DMA halves hold silence) */
+static volatile uint32_t fd_fades;              /* audio: the fades out made (tests/savequiet_test.py) */
+static uint32_t fd_open = 1;                    /* audio: the output open (1), faded out or muted (0) */
+static void out_fade(int32_t *out, uint32_t n)
+{
+    uint32_t i, step = 32768u / n;
+    for (i = 0; i < 2u * n; i++)                /* the level: any word at -60 dBFS (as Q15) or more */
+        if (((uint32_t)(out[i] < 0 ? -out[i] : out[i]) >> 7) >= OUTQ_Q15) {
+            out_loud_t = fm1_ms;
+            break;
+        }
+    if (fd_req && fd_open) {                    /* muted now: this block fades out, 1 -> 0 (a step of the ramp a sample) */
+        for (i = 0; i < n; i++) {
+            int32_t g = (int32_t)(32768u - (i + 1u) * step);
+            out[2u * i] = ((out[2u * i] >> 7) * g >> 15) << 7;
+            out[2u * i + 1u] = ((out[2u * i + 1u] >> 7) * g >> 15) << 7;
+        }
+        fd_open = 0, fd_zero = 0, fd_fades++;
+    } else if (fd_req) {                        /* held: zeros */
+        for (i = 0; i < 2u * n; i++) out[i] = 0;
+        if (fd_zero < 1000u) fd_zero++;
+    } else if (!fd_open) {                      /* let go: this block fades in, 0 -> 1 */
+        for (i = 0; i < n; i++) {
+            int32_t g = (int32_t)(i * step);
+            out[2u * i] = ((out[2u * i] >> 7) * g >> 15) << 7;
+            out[2u * i + 1u] = ((out[2u * i + 1u] >> 7) * g >> 15) << 7;
+        }
+        fd_open = 1, fd_zero = 0;
+    }
+}
+
 static void app_audio(int32_t *out, uint32_t n)
 {
     static uint32_t sum, cnt, reset_seen, cs_sum[CS_N];
@@ -467,7 +576,7 @@ static void app_audio(int32_t *out, uint32_t n)
                                                  * range, their returns (fxo) back up into the mix) */
     q_down(dbus, n), q_down(rbus, n), q_down(gbus, n);
     CS_MARK(CS_MIX);
-    if (xb_used & 1u) {                         /* (V2) the tracks' DRIVE sends: their bus driven, back into the mix */
+    if (xb_used & 1u) {                         /* (V2) the tracks' DRIVE sends: their bus driven by the DRIVE page (V3.0), back into the mix */
         q_down(vbus, n);
         fx_zero(n);
         drive_send(fxo, n);
@@ -484,21 +593,33 @@ static void app_audio(int32_t *out, uint32_t n)
     hall_render(rbus, fxo, n);                  /* SPACE: the REV bus in, the reverb out */
     fx_join(out, n);
     CS_MARK(CS_SPACE);
-    lo = master_here(MP_POST) || dr_amt > 0 || (tf.hl | tf.hn) != 0 || master_here(MP_END);
-    if (lo) q_down(out, 2u * n);                /* (V2: MASTER's filter, DRIVE, TAPE's HISS work at Q15: one of them on, the mix
-                                                 * down to it once, back up after the last) */
+    lo = master_here(MP_POST) || (tf.hl | tf.hn) != 0 || master_here(MP_END);
+    if (lo) q_down(out, 2u * n);                /* (V2: MASTER's filter, TAPE's HISS work at Q15: one of them on, the mix down to
+                                                 * it once, back up after the last) */
     master_filter(out, n, MP_POST);             /* (V2) MASTER, POST REVERB */
     CS_MARK(CS_MASTER);
-    drive_render(out, n);                       /* (V2) DRIVE and its limiter, */
-    CS_MARK(CS_DRIVE);
-    tapefx_render(out, n);                      /* TAPE's HISS (V2: the tracks through it: mix_tracks), */
+    tapefx_render(out, n);                      /* TAPE's HISS (V2: the tracks through it: mix_tracks), (V3.0: no whole-mix DRIVE here) */
     CS_MARK(CS_TAPE);
     perform_render(out, n, lo ? 0u : PB);       /* then the FX layer's tricks, the last stage before MASTER */
     CS_MARK(CS_PERFORM);
     master_filter(out, n, MP_END);              /* (V2) MASTER, END: the very last */
     if (lo) q_up(out, 2u * n);
     CS_MARK(CS_MASTER);
+    click_render(out, n);                       /* (V3.0) the metronome, last in the mix: MASTER and the limiter still apply */
+#ifdef DINGHY_HOST
+    for (i = 0; i < 2u * n; i++) {              /* (tests: the mix's peak here, Q15 of the mix) */
+        uint32_t a = (uint32_t)(out[i] < 0 ? -out[i] : out[i]) >> PB;
+        if (a > host_mix_hold) host_mix_hold = a;
+    }
+#endif
     out_stage(out, n);                          /* (V2) the headroom, the MASTER knob, the limiter */
+#ifdef DINGHY_HOST
+    for (i = 0; i < 2u * n; i++) {              /* (.. and the output's, the DAC's Q15) */
+        uint32_t a = (uint32_t)(out[i] < 0 ? -out[i] : out[i]) >> 7;
+        if (a > host_out_hold) host_out_hold = a;
+    }
+#endif
+    out_fade(out, n);                           /* (V3.0) the level, the fade around a flash window */
     CS_MARK(CS_MASTER);
 #undef CS_MARK
     for (i = 0; i < 2u * n; i += 32u) {         /* (the output's peaks, left and right, roughly: HOME's eye) */
@@ -652,7 +773,8 @@ static uint32_t phys_count(void)                /* PHYS voices sounding: its not
 /* (V2) a voice for a new note of track t: a track never takes another track's voice (1.0: the quietest release of any
  * track, all six on: the oldest note of any, a latched drone too). Its own release of this note, else an idle voice,
  * else its own quietest release; else none: the note not played. A track with no voice at all takes one from the track
- * holding the most (its quietest release, else its oldest note), so none is shut out. PHYS past PHYS_MAX: its own PHYS
+ * holding the most (its quietest release, else its oldest note), so none is shut out. (V3.0) A chord's 2nd and further notes
+ * (more): else the quietest release tail of any other track, never a sounding note: chords stay whole. PHYS past PHYS_MAX: its own PHYS
  * release, else its oldest PHYS note; with none, from the track holding the most PHYS voices */
 static uint32_t trk_voices(uint32_t t, int phys)   /* track t's voices sounding (phys: its PHYS ones): its notes on (the
                                                  * list: a voice just started is its at once, vc[] only a block on),
@@ -662,6 +784,17 @@ static uint32_t trk_voices(uint32_t t, int phys)   /* track t's voices sounding 
     for (i = 0; i < nlat; i++) n += lat_trk[i] == t && (!phys || trk[t].eng == ENG_PHYS);
     for (v = 0; v < NV; v++)
         n += !voice_latched(v) && !voice_idle(v) && vc[v].trk == t && (!phys || vc[v].eng == ENG_PHYS);
+    return n;
+}
+/* (V3.0) when the voices run out, counted in the audio path (note_on's), said by the main loop (the header: VOICES FULL, NOTE TAKEN; SYSTEM 2's
+ * VOICES row counts the voices in use, voices_used) */
+static volatile uint32_t vo_full_n;             /* audio: notes no voice was found for (dropped) */
+static volatile uint32_t vo_take_n;             /* audio: notes that took another track's voice (pick_voice's last way) */
+static uint32_t voices_used(void)               /* the voices in use: a note held, a latched one, a release still sounding (main loop: a look at the voices) */
+{
+    uint32_t v, n = 0;
+    for (v = 0; v < NV; v++)
+        n += !voice_idle(v);
     return n;
 }
 static int take_from(uint32_t t, int phys, int rel, uint32_t *v)   /* track t's quietest release, else (rel 0) its oldest
@@ -678,7 +811,18 @@ static int take_from(uint32_t t, int phys, int rel, uint32_t *v)   /* track t's 
         if (lat_trk[i] == t && (!phys || trk[t].eng == ENG_PHYS)) { *v = drop_at(i); return 1; }
     return 0;
 }
-static int pick_voice(uint32_t t, uint32_t note, uint32_t *v)
+static int take_tail(uint32_t t, uint32_t *v)   /* (V3.0) the quietest release tail (a fading note) of any other track: its voice; none: 0. Never a
+                                                 * note that is sounding (held, latched, playing) */
+{
+    uint32_t w, best = NV;
+    int32_t lv = 0x7FFFFFFF;
+    for (w = 0; w < NV; w++)
+        if (vc[w].stage == ST_REL && vc[w].trk != t && !voice_latched(w) && voice_level(w) < lv) lv = voice_level(w), best = w;
+    if (best < NV) { *v = best; return 1; }
+    return 0;
+}
+static int pick_voice(uint32_t t, uint32_t note, uint32_t *v, int more)   /* (V3.0 more: a chord's 2nd and further notes: so they
+                                                 * are whole, they may take another track's release tail, never its sounding note) */
 {
     uint32_t w, u, most = 0, from = NT;
     int phys = trk[t].eng == ENG_PHYS && phys_count() >= PHYS_MAX;
@@ -688,11 +832,17 @@ static int pick_voice(uint32_t t, uint32_t note, uint32_t *v)
         for (w = 0; w < NV; w++)
             if (!voice_latched(w) && voice_idle(w)) { *v = w; return 1; }
     }
-    if (trk_voices(t, phys)) return take_from(t, phys, !phys, v);   /* (its own release; PHYS: else its oldest PHYS
-                                                 * note; none: not played) */
+    if (trk_voices(t, phys))                    /* (its own release; PHYS: else its oldest PHYS note; V3.0: a chord's 2nd and
+                                                 * further notes (not PHYS): else the quietest release tail of another track;
+                                                 * none: not played) */
+        return take_from(t, phys, !phys, v) || (more && !phys && take_tail(t, v));
     for (u = 0; u < NT; u++)                    /* (none at all: from the track holding the most) */
         if (u != t && trk_voices(u, phys) > most) most = trk_voices(u, phys), from = u;
-    return from < NT && take_from(from, phys, 0, v);
+    if (from < NT && take_from(from, phys, 0, v)) {
+        vo_take_n++;                            /* (V3.0: it took another track's voice) */
+        return 1;
+    }
+    return 0;
 }
 /* (V2) GENERATE on two tracks or more (heard ones): each generating track has a share of the voices the others leave
  * (the tracks not generating: their notes and releases, as ever), the first ones the odd ones over; a generated note
@@ -700,6 +850,8 @@ static int pick_voice(uint32_t t, uint32_t note, uint32_t *v)
  * voice let go (the oldest note it replaces): never another track's (none: not played); a generated chord, its share's
  * notes at most (the root first). One track generating, the keys, the sequencer, the arp: the voice rule as ever */
 static volatile uint32_t gen_on;                /* (seq.c's: bit t, track t generates) */
+static volatile uint8_t gen_md[NT], gen_rg[NT];   /* (gen.c's: a track's MODE, RANGE; and its OCTAVE: store.c keeps them with the project) */
+static volatile int8_t gen_oc[NT];
 static uint32_t gen_took, gen_short;            /* (firmware/src/probe.c: generated notes that took another track's voice, chord
                                                  * notes within the share not played) */
 static uint32_t gen_share(uint32_t t)           /* track t's share (0: not two tracks generating, the rule as ever) */
@@ -762,7 +914,7 @@ static void note_on(uint32_t t, uint32_t id, uint32_t note, uint32_t src, int ec
     }
     ns[0] = (uint8_t)note, n = 1;
     if (ch < 0 && trk[t].chord) n = chord_notes(t, note, ns);
-    else if (ch > 0) n = chord_notes_tv(ch & 15, ch >> 4 & 7, note, ns);
+    else if (ch > 0) n = chord_notes_tv(t, ch & 15, ch >> 4 & 7, note, ns);
     if (src == SRC_GEN && gen_hi) {             /* (V2: GENERATE's chord: its notes past the range folded in by octaves
                                                  * (in the SCALE still), the same twice once) */
         uint32_t k, m = 0;
@@ -780,9 +932,10 @@ static void note_on(uint32_t t, uint32_t id, uint32_t note, uint32_t src, int ec
     for (i = 0; i < n; i++) {
         if (i < no)                             /* its own voice again */
             v = own[i];
-        else if (!(gs ? gen_pick(t, ns[i], &v) : pick_voice(t, ns[i], &v))) {   /* (V2: no voice of its own for it: not
+        else if (!(gs ? gen_pick(t, ns[i], &v) : pick_voice(t, ns[i], &v, i > 0u))) {   /* (V2: no voice of its own for it: not
                                                  * played) */
             gen_short += src == SRC_GEN;
+            vo_full_n++;                        /* (V3.0: no voice for it: dropped) */
             continue;
         }
         if (src == SRC_GEN && i >= no && !voice_idle(v) && vc[v].trk != t) gen_took++;
@@ -829,6 +982,42 @@ static int quiet(void)                          /* nothing sounds, not even a re
                                                  * editor's writes go on; the flash's ~50 ms stops it a moment. Before,
                                                  * they waited for ever) */
 }
+#define SAVE_QUIET_MS 1000u                     /* (V3.0) the output at -60 dBFS or less this long (out_loud_t): the saves go on; */
+#define SAVE_FORCE_MS 60000u                    /* .. or the hands at rest this long (an INF reverb, FREEZE, a feedback that never ends): saved anyway, with the fade */
+static int save_gate(uint32_t hands_rest)       /* the autosave, a SOUNDS save, the settings' save: no voice sounds, and the output quiet 1 s or the hands at rest 60 s */
+{
+    return voices_silent() && (fm1_ms - out_loud_t >= SAVE_QUIET_MS || hands_rest >= SAVE_FORCE_MS);
+}
+static void hd_say(const char *m);
+#ifndef GRIMM_WEB
+#define FD_WAIT_MS 100u                         /* (the audio is not running: none waited for) */
+static uint32_t fg_depth, fg_on;
+static void fg_begin(void)                      /* a flash window opens (an autosave, a slot, the settings, a sound, a sample's erase or write, the editor's PUT): the output
+                                                 * not silent: faded out, zeros in both DMA halves, then the flash goes on; nested windows: the outermost */
+{
+    uint32_t t;
+    fg_depth++;
+    if (fg_on || fm1_ms - out_loud_t >= 40u) return;   /* (muted already, or silent: nothing to fade; a nested window looks again: a note that began meanwhile) */
+    fg_on = 1, fd_req = 1;
+    hd_say("SAVING");
+    for (t = fm1_ms; fd_zero < 2u && fm1_ms - t < FD_WAIT_MS;) platform_poll();
+#ifdef DINGHY_HOST
+    printf("%6u ms  flash window: faded, %u blocks of zeros\n", fm1_ms, fd_zero);   /* (tests/savequiet_test.py) */
+#endif
+}
+static void fg_end(void)                        /* the window closes: the next audio block fades in */
+{
+    if (!fg_depth || --fg_depth) return;
+    if (!fg_on) return;
+    fg_on = 0, fd_req = 0;
+#ifdef DINGHY_HOST
+    printf("%6u ms  flash window: over\n", fm1_ms);
+#endif
+}
+#else
+static void fg_begin(void) {}
+static void fg_end(void) {}
+#endif
 /* audio: the overload guard. Blocks that run over their time (6 voices of the heaviest sources, chords, all the
  * effects) leave the main loop no time: the screen stops, then the watchdog restarts the FM-1. Eight blocks in a row
  * over their time (~46 ms behind, not a block near it: the key scan's interrupt counts in a block's time, the FX
@@ -904,12 +1093,15 @@ static void key_ask(uint32_t c, uint32_t t, uint32_t id, uint32_t note, int echo
                                                  * key's: that one's echo went out) */
     int32_t h;
     if (trk[t].arp) {
-        if (c == NQ_TOGGLE && (h = arp_root(t, note)) >= 0) arp_take(t, (uint32_t)h, h < 27);
+        if (c == NQ_TOGGLE && arp_has(t, id)) arp_take(t, id, id < 27u);   /* (V3.0: the key's own note first: a lit key switches its own note
+                                                 * off, whatever pitch it plays now (the octave moved) */
+        else if (c == NQ_TOGGLE && (h = arp_root(t, note)) >= 0) arp_take(t, (uint32_t)h, h < 27);
         else if (c == NQ_ON || c == NQ_TOGGLE) arp_add(t, id, note, echo);
         else if (arp_has(t, id)) arp_take(t, id, echo);
         return;
     }
-    if (c == NQ_TOGGLE && (h = note_find_root(t, note)) >= 0) note_off(t, lat_id[h], SRC_KEY, lat_id[h] < 27u);
+    if (c == NQ_TOGGLE && note_find(t, id, SRC_KEY) >= 0) note_off(t, id, SRC_KEY, id < 27u);   /* (V3.0: its own note first, as above) */
+    else if (c == NQ_TOGGLE && (h = note_find_root(t, note)) >= 0) note_off(t, lat_id[h], SRC_KEY, lat_id[h] < 27u);
     else if (c == NQ_ON || c == NQ_TOGGLE) note_on(t, id, note, SRC_KEY, echo, -1);
     else note_off(t, id, SRC_KEY, echo);
 }
@@ -1019,6 +1211,7 @@ static void clog_p(uint32_t src, uint32_t pg, const volatile int32_t *p, int32_t
 #include "store.c"                              /* SOUNDS, the working project (autosave), slots A..D, undo (store.c) */
 
 /* main loop: SAVE's pages and its held layer, PRESETS, undo, the header's message for a moment */
+static volatile int32_t gs_slot, gs_act;        /* (V3.0) GENERATE (SAVE's third page): SLOT (A..D), ACTION (LOAD, SAVE, ERASE) */
 static volatile int32_t sv_slot, sv_cat, sv_type, sv_act, pj_slot, pj_act;   /* SOUNDS: SLOT, CATEGORY, TYPE (0 ALL,
                                                  * then a source + 1), ACTION; PROJECTS: SLOT (A..D), ACTION */
 static const char *const SV_ACT[3] = {"LOAD", "SAVE", "CLEAR"};
@@ -1067,6 +1260,9 @@ static struct {
 #define SET_VER 3u
 static uint32_t set_dirty, set_t;               /* the settings changed, when */
 static volatile int32_t sy_vel;                 /* (V2) SYSTEM 3's VELOCITY (its knob) */
+#define THEME_N 3u                              /* (V3.0 THEMES) the themes there are (ui.c UI_THEMES): EYE, BRUTAL, MINIMAL; set.latch bits 4, 5 hold the one on, bit 6 GLOW */
+static volatile int32_t sy_theme;               /* (V3.0) SYSTEM 3's THEME (its knob 3) */
+static volatile int32_t sy_glow;                /* (V3.0) its GLOW (knob 4; MINIMAL's: the halo round lines and text) */
 static volatile int32_t sy_col, sy_mch, sy_tune, sy_scr, sy_learn, sy_out, sy_fac, sy_clk, sy_latch;   /* SYSTEM's,
                                                  * SYSTEM 2's, SYSTEM 3's knobs (sy_fac: SAMPLES, 1 RESTORE: OCT+
                                                  * writes the factory ones) */
@@ -1084,6 +1280,7 @@ static uint32_t hd_until, as_err;               /* (as_err: an autosave failed, 
                                                  * save, while a computer reads the USB audio (a flash step stops the key
                                                  * scan, the LEDs and the stream ~50 ms: the lights flickered, the
                                                  * recording had a hole); else 2.5 s, 2 s */
+static uint32_t sl_pend, sl_wait;               /* (V3.0) a slot saved or erased by hand is in RAM, its flash write pending (slot_dirty): sl_wait: it waits (the sequencer plays, or a voice sounds): the header says so till it is written */
 static uint32_t as_wait, sv_wait;               /* an autosave waits for the voices to fall silent; that, or a SOUNDS
                                                  * SAVE / CLEAR, waits (ui.c: SAVES WHEN SILENT) */
 static uint32_t sv_said;                        /* (V2) when that wait began: the header says so SV_SAY_MS, then gives
@@ -1102,6 +1299,7 @@ static int32_t ch_last = -1;                    /* SEL's picture: the note last 
 #define KEY0 53u                                /* key 0 = F3 */
 #include "gen.c"                                /* GR!MM V2: GENERATE (FX held + the black keys F#3 .. D#4) */
 #define OCT_BOTH (1u << BTN_OCT_DOWN | 1u << BTN_OCT_UP)
+#define VO_SAY_MS 1500u                         /* (V3.0) VOICES FULL, NOTE TAKEN: at most one in this time */
 #define HOLD_MS 600u                            /* a button held this long: its hold function (HOME: SYSTEM) */
 
 static uint32_t pct10(uint32_t ticks)           /* ticks a block -> tenths of a % of the budget, at most 409.5 % */
@@ -1131,7 +1329,7 @@ static char *put_ms(char *s, uint32_t q16)      /* a time, ms in Q16: "5 ms", "1
  * tap opens its first page, again the next (round); SYSTEM is HOME's, held */
 enum { PG_SOUND, PG_SOURCE, PG_ENV, PG_LFO, PG_SCALE, PG_CHORD, PG_SONG, PG_HOME, PG_MIX1, PG_MIX2, PG_SYSTEM,
        PG_SYS2, PG_SOUNDS, PG_PROJECTS, PG_ARP, PG_GRID, PG_PATTERN, PG_TAPE, PG_GRAIN, PG_DELAY, PG_SPACE, PG_PERFORM,
-       PG_TRACK, PG_FMALGO, PG_FMOP, PG_MASTER, PG_DRIVE, PG_SYS3, PG_PDLINE, PG_PDENV, NPAGE };   /* (the newer last: MIDI LEARN's links keep the pages' numbers they
+       PG_TRACK, PG_FMALGO, PG_FMOP, PG_MASTER, PG_DRIVE, PG_SYS3, PG_PDLINE, PG_PDENV, PG_LEVELS, PG_GENSAVE, NPAGE };   /* (the newer last: MIDI LEARN's links keep the pages' numbers they
                                                  * have; in their button's round by pg_key. TRACK: gone in step 25, its
                                                  * number kept: sys_load moves its links onto HOME) */
 typedef struct {
@@ -1145,7 +1343,7 @@ static const page_t PAGES[NPAGE] = {
     {"SOURCE", BTN_EDIT, 1, 1, 1, {"SOURCE", "LATCH", "", "GLIDE"}},   /* (V2: VOICE: KNOB 3 its TYPE; KNOB 4 GLIDE) */
     {"ENV", BTN_ENV, 1, 1, 1, {"ATTACK", "DECAY", "SUSTAIN", "RELEASE"}},
     {"LFO", BTN_LFO, 1, 1, 1, {"RATE", "DEPTH", "DESTINATION", "SHAPE"}},
-    {"SCALE", BTN_SEL, 1, 0, 1, {"ROOT", "SCALE", "", ""}},
+    {"SCALE", BTN_SEL, 1, 0, 1, {"ROOT", "SCALE", "", "MODE"}},   /* (V3.0: KNOB 4 MIX / SOLO) */
     {"CHORD", BTN_SEL, 1, 0, 1, {"CHORD TYPE", "VOICING", "", ""}},
     {"SONG", BTN_GLO, 1, 0, 1, {"SECTION", "PATTERN", "REPEATS", "MODE"}},
     {"HOME", BTN_HOME, 1, 1, 1, {"VOLUME", "CUTOFF", "RESONANCE", "FX"}},   /* (the track's: its LEVEL, its filter, its
@@ -1173,17 +1371,20 @@ static const page_t PAGES[NPAGE] = {
     {"FM OP", BTN_EDIT, 1, 1, 1, {"RATIO", "LEVEL", "ATTACK", "DECAY"}},  /* (the operator OP selects) */
     {"MASTER", BTN_FX, 1, 0, 1, {"CUTOFF", "RESONANCE", "TYPE", "POSITION"}},   /* (V2: FX's 5th and 6th, master.c) */
     {"DRIVE", BTN_FX, 1, 0, 1, {"AMOUNT", "TYPE", "TONE", "MIX"}},
-    {"SYSTEM 3", BTN_HOME, 1, 0, 0, {"LATCH", "VELOCITY", "", ""}},   /* (V2: VELOCITY: a MIDI note's volume; a NEW
+    {"SYSTEM 3", BTN_HOME, 1, 0, 0, {"LATCH", "VELOCITY", "THEME", ""}},   /* (V2: VELOCITY: a MIDI note's volume; a NEW
                                                  * project's tracks' LATCH) */
     {"LINE 2", BTN_EDIT, 1, 1, 1, {"WAVE", "DCW", "RING", "NOISE"}},   /* (V2: a PHASE track's, after SOURCE: phase.c) */
     {"PHASE ENV", BTN_EDIT, 1, 1, 1, {"DCW ENV", "DCW DECAY", "PITCH ENV", "PITCH DECAY"}},   /* (V2: a PHASE track's, after
                                                  * LINE 2) */
+    {"LEVELS", BTN_HOME, 1, 0, 1, {"T1", "T2", "T3", "T4"}},   /* (V3.0: HOME's 4th page, after MIXER 2: KNOB 1..4 are T1..T4's LEVEL, the
+                                                 * same value as HOME's VOLUME and MIXER 1's LEVEL; no selected track) */
+    {"GENERATE", BTN_SAVE, 1, 0, 1, {"SLOT", "", "", "ACTION"}},   /* (V3.0: SAVE's third page, after PROJECTS: the four generative slots A..D, each the four tracks' GENERATE; as PROJECTS: LOAD, SAVE, ERASE; gs_do) */
 };
 static uint32_t pg_key(uint32_t p)              /* its place in its button's round */
 {
     return p == PG_FMALGO ? PG_SOUND * 4u + 1u : p == PG_FMOP ? PG_SOUND * 4u + 2u :
-           p == PG_PDLINE ? PG_SOURCE * 4u + 1u : p == PG_PDENV ? PG_SOURCE * 4u + 2u : p * 4u;   /* (V2: PHASE's pages
-                                                 * after SOURCE) */
+           p == PG_PDLINE ? PG_SOURCE * 4u + 1u : p == PG_PDENV ? PG_SOURCE * 4u + 2u :
+           p == PG_LEVELS ? PG_MIX2 * 4u + 1u : p == PG_GENSAVE ? PG_PROJECTS * 4u + 1u : p * 4u;   /* (V2: PHASE's pages after SOURCE; V3.0: LEVELS after MIXER 2, GENERATE after PROJECTS) */
 }
 static int pg_on(uint32_t p)                    /* in its button's round now (FM ALGO, FM OP: an FM track's only) */
 {
@@ -1265,13 +1466,16 @@ static volatile int32_t *knob_param(uint32_t pg, uint32_t k)   /* what KNOB k + 
                          k == 2u ? &song_rep[clamp(song_sect, 0, SONG_N - 1)] : &song_mode;
     case PG_LFO: return k == 0u ? &trk[sel].lfo_rate : k == 1u ? &trk[sel].lfo_depth : k == 2u ? &trk[sel].lfo_dest :
                         &trk[sel].lfo_shape;
-    case PG_SCALE: return k == 0u ? &sc_root : k == 1u ? &sc_scale : 0;
+    case PG_SCALE: return k == 3u ? &sc_mode :   /* (V3.0: KNOB 4 MODE: MIX, SOLO) */
+                          k == 0u ? (sc_mode && trk[sel].sc_has ? &trk[sel].sc_or : &sc_root) :   /* (SOLO: the selected track's own ROOT, SCALE) */
+                          k == 1u ? (sc_mode && trk[sel].sc_has ? &trk[sel].sc_os : &sc_scale) : 0;
     case PG_CHORD: return k == 0u ? &trk[sel].ch_type : k == 1u ? &trk[sel].ch_voice : 0;
     case PG_ARP: return k == 0u ? &trk[sel].arp_mode : k == 1u ? &trk[sel].arp_rate : k == 2u ? &trk[sel].arp_oct :
                         &trk[sel].arp_gate;
     case PG_HOME: return k == 0u ? &trk[sel].level : k == 1u ? &trk[sel].cut : k == 2u ? &trk[sel].res : &trk[sel].fx;
     case PG_MIX1: return k == 0u ? mx_tile(sel, (uint32_t)clamp(mx_sq, 0, MX_N - 1)) : 0;
     case PG_MIX2: return k == 0u ? &trk[sel].pan : k == 1u ? &trk[sel].ftype : k == 2u ? &trk[sel].fpos : 0;
+    case PG_LEVELS: return &trk[k & 3u].level;   /* (V3.0: KNOB k + 1 is track k's LEVEL) */
     case PG_FMALGO: return k == 0u ? &trk[sel].fm_alg : k == 1u ? &trk[sel].fm_fb : k == 2u ? &fm_op :
                            &trk[sel].fmo[clamp(fm_op, 0, 5)][FO_FINE];
     case PG_FMOP: return &trk[sel].fmo[clamp(fm_op, 0, 5)][k == 0u ? FO_RATIO : k == 1u ? FO_LEVEL : k == 2u ? FO_ATK : FO_DEC];
@@ -1289,9 +1493,10 @@ static volatile int32_t *knob_param(uint32_t pg, uint32_t k)   /* what KNOB k + 
     case PG_PATTERN: return k == 0u ? &seq[sel].steps : k == 1u ? &seq[sel].div : k == 2u ? &seq[sel].swing : &seq[sel].mode;
     case PG_SOUNDS: return k == 0u ? &sv_slot : k == 1u ? &sv_cat : k == 2u ? &sv_type : &sv_act;
     case PG_PROJECTS: return k == 0u ? &pj_slot : k == 3u ? &pj_act : 0;   /* (CATEGORY, TYPE: "-") */
+    case PG_GENSAVE: return k == 0u ? &gs_slot : k == 3u ? &gs_act : 0;
     case PG_SYSTEM: return k == 0u ? &sy_col : k == 1u ? &sy_mch : k == 2u ? &sy_tune : &sy_scr;
     case PG_SYS2: return k == 0u ? &sy_learn : k == 1u ? &sy_out : k == 2u ? &sy_fac : &sy_clk;
-    case PG_SYS3: return k == 0u ? &sy_latch : k == 1u ? &sy_vel : 0;   /* (V2: LATCH, VELOCITY) */
+    case PG_SYS3: return k == 0u ? &sy_latch : k == 1u ? &sy_vel : k == 2u ? &sy_theme : k == 3u && sy_theme == 2 ? &sy_glow : 0;   /* (V2: LATCH, VELOCITY; V3.0: THEME; GLOW in MINIMAL) */
     default: return 0;                          /* (not built yet: the knobs do nothing) */
     }
 }
@@ -1306,12 +1511,12 @@ static int32_t knob_max(uint32_t pg, uint32_t k)
     return pg == PG_SOUND ? sel_engine()->max[k] : pg == PG_SOURCE ? (k == 3u ? 127 : k == 2u ? NVT - 1 : k ? 1 : (int32_t)NENG - 1) :
            pg == PG_GRID ? GRID_MAX[k] : pg == PG_PATTERN ? PATT_MAX[k] :
            pg == PG_SOUNDS ? (k == 0u ? SND_N - 1 : k == 1u ? NCAT - 1 : k == 2u ? (int32_t)NENG : 2) :
-           pg == PG_PROJECTS ? 3 : pg == PG_SCALE ? (k ? NSCALE - 1 : 11) : pg == PG_CHORD ? (k ? NVOICING - 1 : NCHORD - 1) :
+           pg == PG_PROJECTS ? 3 : pg == PG_GENSAVE ? (k == 0u ? 3 : 2) : pg == PG_SCALE ? (k >= 2u ? 1 : k ? NSCALE - 1 : 11) : pg == PG_CHORD ? (k ? NVOICING - 1 : NCHORD - 1) :
            pg == PG_ARP ? (k == 0u ? NARPMODE - 1 : k == 1u ? NARPRATE - 1 : k == 2u ? 4 : 100) :
            pg == PG_LFO ? (k == 0u ? 127 : k == 1u ? 100 : k == 2u ? NLFODEST - 1 : NLFOSHAPE - 1) :
            pg == PG_SONG ? (k == 0u ? SONG_N - 1 : k == 1u ? SONG_END : k == 2u ? 16 : NSONGMODE - 1) :
            pg == PG_SYSTEM ? (k == 0u ? 3 : k == 1u ? MCH_MAX : k == 2u ? 50 : 4) : pg == PG_SYS2 ? (k == 3u ? CK_N - 1 : k ? 1 : 2) :
-           pg == PG_SYS3 ? 1 : pg == PG_PDLINE ? (k == 0u ? 8 : k == 1u ? 127 : 1) : pg == PG_PDENV ? (k == 2u ? 63 : 127) :
+           pg == PG_SYS3 ? (k == 2u ? (int32_t)THEME_N - 1 : 1) : pg == PG_PDLINE ? (k == 0u ? 8 : k == 1u ? 127 : 1) : pg == PG_PDENV ? (k == 2u ? 63 : 127) :
            pg == PG_HOME && k == 3u ? 200 : pg == PG_FMALGO ? (k == 0u ? 31 : k == 1u ? 7 : k == 2u ? 5 : 99) :
            pg == PG_FMOP ? (k ? 99 : 31) : pg == PG_MIX2 ? (k == 1u ? NFTYPE - 1 : k == 2u ? 1 : 127) :
            pg == PG_MASTER ? (k == 2u ? NFTYPE - 1 : k == 3u ? NMPOS - 1 : 127) :
@@ -1395,7 +1600,10 @@ static void knob_text(uint32_t pg, uint32_t k, char *s)   /* knob k's value on p
         else if (k == 2u) put_pc(s, v);
         else put_ms(s, 10u * pow2_q16((v * 33) >> 1));
         return;
-    case PG_SCALE: if (k < 2u) put_s(s, k ? SC_NAME[clamp(v, 0, NSCALE - 1)] : SC_NOTE[clamp(v, 0, 11)]); return;
+    case PG_SCALE:
+        if (k == 3u) put_s(s, v ? "SOLO" : "MIX");   /* (V3.0: MODE) */
+        else if (k < 2u) put_s(s, k ? SC_NAME[clamp(v, 0, NSCALE - 1)] : SC_NOTE[clamp(v, 0, 11)]);
+        return;
     case PG_CHORD: if (k < 2u) put_s(s, k ? VC_NAME[clamp(v, 0, NVOICING - 1)] : CH_SHORT[clamp(v, 0, NCHORD - 1)]); return;
     case PG_SONG:
         if (k == 0u || k == 2u) put_u(s, (uint32_t)v + (k ? 0u : 1u));
@@ -1413,7 +1621,7 @@ static void knob_text(uint32_t pg, uint32_t k, char *s)   /* knob k's value on p
         else if (k == 1u) put_s(s, ARP_RATE_NAME[clamp(v, 0, NARPRATE - 1)]);
         else put_s(put_u(s, (uint32_t)v), k == 3u ? " %" : "");
         return;
-    case PG_HOME: case PG_MIX1: put_pc(s, v); return;
+    case PG_HOME: case PG_MIX1: case PG_LEVELS: put_pc(s, v); return;
     case PG_MIX2:
         if (k == 1u) { put_s(s, FT_NAME[clamp(v, 0, NFTYPE - 1)]); return; }
         if (k == 2u) { put_s(s, v ? "POST" : "PRE"); return; }
@@ -1547,6 +1755,13 @@ static void slot_do_save(uint32_t s)            /* the state into slot s (used: 
     }
     ow_slot = -1;
     slot_save(s);
+    sl_pend = 1;                                /* (in RAM now, the slot in use at once; the flash write comes with the autosave: when the sequencer stands, the hands rest, no voice sounds) */
+    if (playing || !save_gate(0)) {             /* (V3.0: it cannot be written now: said, and the header keeps saying so till it is: sl_wait) */
+        m[0] = (char)('A' + s), m[1] = ':', m[2] = ' ';   /* ("A: SAVES WHEN SILENT") */
+        put_s(m + 3, playing ? "SAVES ON STOP" : "SAVES WHEN SILENT");
+        hd_say(m);
+        return;
+    }
     put_s(m, "SAVED "), m[6] = (char)('A' + s), m[7] = 0;
     hd_say(m);
 }
@@ -1570,8 +1785,74 @@ static void sv_sound(uint32_t act, uint32_t i, uint32_t cat, uint32_t t)   /* SO
     int rc = act == 1u ? snd_save(i, t, cat) : snd_clear(i);
     hd_say(rc ? "NOT DONE" : act == 1u ? "SAVED" : "CLEARED");
 }
+/* ---- (V3.0) SAVE's third page, GENERATE: the four generative slots A..D, each the four tracks' GENERATE (on / off, MODE, OCTAVE, RANGE) and nothing else, kept in the settings' sector (flash_store.c gsl_*).
+ * SAVE writes at once, also while tracks generate and the sequencer plays: the flash write inside a faded window (fg_begin / fg_end: the output fades out over one block, zeros, ~24 ms of flash, a fade in:
+ * about 50 ms of dip), no waiting for silence. LOAD applies at once: a track switched on starts as if switched on by hand, one switched off lets its pattern play again as ever. Not undoable */
+static int32_t gow_slot = -1;                   /* a used generative slot asked to be saved into: the same again within 3 s */
+static uint32_t gow_until;
+static int gs_used(uint32_t s) { return gsl_rec[0] >> (s & 3u) & 1u; }
+static int gs_save(uint32_t s)
+{
+    uint32_t t;
+    for (t = 0; t < NT; t++) gsl_rec[1u + 4u * (s & 3u) + t] = (uint8_t)gen_code(t);
+    gsl_rec[0] |= (uint8_t)(1u << (s & 3u));
+    return gsl_save();
+}
+static void gs_load(uint32_t s)
+{
+    uint32_t t;
+    for (t = 0; t < NT; t++) gen_set(t, gsl_rec[1u + 4u * (s & 3u) + t]);
+}
+static int gs_erase(uint32_t s)
+{
+    uint32_t t;
+    for (t = 0; t < NT; t++) gsl_rec[1u + 4u * (s & 3u) + t] = 0;
+    gsl_rec[0] &= (uint8_t)~(1u << (s & 3u));
+    return gsl_save();
+}
+static void gs_say(uint32_t s, const char *tail)   /* "GEN A SAVED" */
+{
+    char m[24], *e = put_s(m, "GEN ");
+    e[0] = (char)('A' + (s & 3u)), e[1] = ' ', e[2] = 0;
+    put_s(e + 2, tail);
+    hd_say(m);
+}
+static void gs_do(void)                         /* OCT+ on the GENERATE page: its ACTION */
+{
+    uint32_t s = (uint32_t)gs_slot & 3u;
+    int rc;
+    switch (clamp(gs_act, 0, 2)) {
+    case 0:
+        if (!gs_used(s)) { gs_say(s, "EMPTY"); return; }
+        gs_load(s);
+        gs_say(s, "LOADED");
+        return;
+    case 1:
+        if (gs_used(s) && !(gow_slot == (int32_t)s && fm1_ms < gow_until)) {
+            char m[24], *e = put_s(m, "AGAIN: OVERWRITE GEN ");
+            e[0] = (char)('A' + s), e[1] = 0;
+            gow_slot = (int32_t)s, gow_until = fm1_ms + 3000u;
+            put_s(hd_msg, m), hd_until = gow_until;
+            return;
+        }
+        gow_slot = -1;
+        fg_begin();
+        rc = gs_save(s);
+        fg_end();
+        gs_say(s, rc ? "NOT SAVED" : "SAVED");
+        return;
+    default:
+        if (!gs_used(s)) { gs_say(s, "EMPTY"); return; }
+        fg_begin();
+        rc = gs_erase(s);
+        fg_end();
+        gs_say(s, rc ? "NOT ERASED" : "ERASED");
+        return;
+    }
+}
 static void sv_do(void)                         /* OCT+ on a SAVE page: its ACTION */
 {
+    if (page == PG_GENSAVE) { gs_do(); return; }   /* (V3.0) */
     if (page == PG_SOUNDS) {
         uint32_t i = (uint32_t)clamp(sv_slot, 0, SND_N - 1);
         const uint8_t *r = snd_rec(i);
@@ -1581,8 +1862,8 @@ static void sv_do(void)                         /* OCT+ on a SAVE page: its ACTI
             snd_apply(r, sel);
             brw_at(sel, r);
             hd_say("LOADED");
-        } else if (playing || !voices_silent()) {   /* SAVE, CLEAR: the flash only while the sequencer stands and
-                                                 * no voice sounds (latched notes too) */
+        } else if (playing || !save_gate(0)) {   /* SAVE, CLEAR: the flash only while the sequencer stands, no voice sounds (latched notes
+                                                 * too) and the output has been quiet 1 s (V3.0) */
             sv_pend = sv_act, sv_pend_slot = i, sv_pend_cat = (uint32_t)clamp(sv_cat, 0, NCAT - 1), sv_pend_trk = sel;
             hd_say(playing ? "SAVES ON STOP" : "SAVES WHEN SILENT");
         } else
@@ -1596,6 +1877,7 @@ static void sv_do(void)                         /* OCT+ on a SAVE page: its ACTI
         if (!slot_used((uint32_t)pj_slot & 3u)) { hd_say("EMPTY"); return; }
         undo_take(UK_ONE | ++uk_n, pj_slot & 3);
         slot_erase((uint32_t)pj_slot & 3u);
+        sl_pend = 1;                            /* (V3.0: its flash write pending, as a save's) */
         hd_say("ERASED");
         return;
     default:
@@ -1691,7 +1973,7 @@ static void knob_step(uint32_t pg, uint32_t k, int32_t d)   /* KNOB k + 1 on pag
     if (pg == PG_SOUND && k == 0u && sel_eng() == ENG_FM) undo_take(UK_SND | sel, -1);   /* FM's PATCH: its edits) */
     if (pg == PG_SOURCE && k == 0u) set_source(*p + d);
     else if (pg == PG_SOURCE && k == 1u) set_latch(*p + d);
-    else if (pg == PG_GRID && k == 0u && sc_scale > 0) *p = sc_walk(*p, d);   /* (a SCALE: its notes only) */
+    else if (pg == PG_GRID && k == 0u && sc_st(sel) > 0) *p = sc_walk_t(sel, *p, d);   /* (a SCALE: its notes only) */
     else if (pg == PG_GRID && k == 0u && !*p && d > 0) *p = 60;   /* NOTE from OFF: C4, then on from there */
     else *p = clamp(*p + d, lo, hi);
     clog_p(knob_src, pg, p, old);               /* (rc9: a track's mix: logged) */
@@ -1724,10 +2006,11 @@ static void learn_knob(uint32_t pg, uint32_t k) /* a knob turned while LEARN wai
     if (!learn_st || pg == PG_SYSTEM || pg == PG_SYS2 || pg == PG_SYS3 || PAGES[pg].btn == BTN_SAVE || pg == PG_PERFORM ||
         !knob_param(pg, k))
         return;
-    if (pg == PG_MIX1 || (pg == PG_HOME && k == 0u)) {   /* (V2: linked as 1.0 linked them, MX_LK; HOME's VOLUME:
-                                                 * the track's LEVEL, as MIXER 1's) */
-        uint32_t i = pg == PG_HOME ? (uint32_t)MX_LEVEL : (uint32_t)clamp(mx_sq, 0, MX_N - 1);
-        learn_to[0] = PG_MIX1, learn_to[1] = MX_LK[i][0], learn_to[2] = (uint8_t)sel, learn_to[3] = MX_LK[i][1];
+    if (pg == PG_MIX1 || (pg == PG_HOME && k == 0u) || pg == PG_LEVELS) {   /* (V2: linked as 1.0 linked them, MX_LK; HOME's VOLUME:
+                                                 * the track's LEVEL, as MIXER 1's; V3.0: LEVELS' KNOB k + 1: track k's LEVEL, the
+                                                 * same link) */
+        uint32_t i = pg == PG_HOME || pg == PG_LEVELS ? (uint32_t)MX_LEVEL : (uint32_t)clamp(mx_sq, 0, MX_N - 1);
+        learn_to[0] = PG_MIX1, learn_to[1] = MX_LK[i][0], learn_to[2] = (uint8_t)(pg == PG_LEVELS ? k : sel), learn_to[3] = MX_LK[i][1];
         learn_st = 2;
         return;
     }
@@ -1787,7 +2070,7 @@ static void cc_apply(const uint8_t *L, uint32_t val)   /* a linked CC: its param
         if (pg == PG_GRID && k == 0u) {         /* NOTE: the note (a SCALE: its nearest), 0 OFF */
             seq_step_t *st = grid_step();
             undo_take(UK_STEP | sel << 8 | (uint32_t)seq[sel].cursor, -1);
-            *p = v ? (int32_t)sc_snap((uint32_t)v) : 0;
+            *p = v ? (int32_t)sc_snap_t(sel, (uint32_t)v) : 0;
             grid_put();
             if (!*p) st->lmask = 0, st->chord = 0;
         } else if (pg == PG_MIX1) {
@@ -1852,7 +2135,8 @@ static void sys_sync(void)
     int8_t tn = (int8_t)clamp(sy_tune, -50, 50);
     uint8_t col = (uint8_t)clamp(sy_col, 0, 3), mch = (uint8_t)clamp(sy_mch, 0, MCH_MAX), scr = (uint8_t)clamp(sy_scr, 0, 4);
     uint8_t out = (uint8_t)clamp(sy_out, 0, 1), clk = (uint8_t)clamp(sy_clk, 0, CK_N - 1);
-    uint8_t la = (uint8_t)(clamp(sy_latch, 0, 1) | clamp(sy_vel, 0, 1) << 1);   /* (V2: LATCH, VELOCITY) */
+    uint8_t la = (uint8_t)(clamp(sy_latch, 0, 1) | clamp(sy_vel, 0, 1) << 1 | clamp(sy_theme, 0, (int32_t)THEME_N - 1) << 4 | clamp(sy_glow, 0, 1) << 6);   /* (V2: LATCH,
+                                                 * VELOCITY; V3.0: THEME, bits 4, 5; GLOW, bit 6) */
     uint32_t n, t;
     if (mch != set.mch || (set.out && !out)) mo_flush = 1;
     if (mch != set.mch)
@@ -1868,6 +2152,7 @@ static void sys_sync(void)
         set_dirty = 1, set_t = fm1_ms;
     }
     ck_mode = set.clk, rt_usb_fast = set.clk == CK_USB;   /* (CLOCK: the audio ISR's, platform.c's) */
+    ui_theme_set((uint32_t)clamp(sy_theme, 0, (int32_t)THEME_N - 1));   /* (V3.0 THEMES: the theme's palette first, then its accent) */
     ui_acc = UI_ACCENTS[set.col & 3u];
     tune_f = (set.tune * 23666 + set.tune * set.tune * 7) / 10000;   /* (2^(c / 1200) - 1, x 4096) */
     mo_seq = set.out, snd_latch_off = set.latch & 1u, vel_on = set.latch >> 1 & 1u;
@@ -1892,11 +2177,14 @@ static void sys_load(void)                      /* the settings at power-on into
     }
     if (set.mch > MCH_MAX) set.mch = 0;
     if (set.clk >= CK_N) set.clk = CK_INT;
-    if (set.latch > 3u) set.latch = 0;
+    set.latch &= 0x73u;                         /* (V3.0: CLICK is not a setting. A V3.0 test build saved it in bit 2: gone, LATCH and
+                                                 * VELOCITY kept; THEME: bits 4, 5; GLOW: bit 6) */
+    if ((set.latch >> 4 & 3u) >= THEME_N) set.latch &= 0x43u;   /* (a theme this firmware has not: EYE) */
     if (set.oct < -2 || set.oct > 2) set.oct = 0;
     if (set.nlk > NLINK) set.nlk = 0;
     sy_col = set.col, sy_mch = set.mch, sy_tune = set.tune, sy_scr = set.scr, sy_out = set.out, sy_clk = set.clk;
-    sy_latch = set.latch & 1u, sy_vel = set.latch >> 1 & 1u;
+    sy_latch = set.latch & 1u, sy_vel = set.latch >> 1 & 1u, sy_theme = set.latch >> 4 & 3u, sy_glow = set.latch >> 6 & 1u;
+    cl_on = 0;                                  /* (V3.0: CLICK always starts off) */
     sys_sync();
     set_dirty = 0;
     if (!set.ver)                               /* (steps 20..24's; V1.0's are version 1: as they are) */
@@ -1909,6 +2197,14 @@ static void sys_load(void)                      /* the settings at power-on into
 }
 /* HOME's KNOB k + 1 turned: what it changed in the header ~1.5 s ("T2 VOL 090", "T2 CUTOFF 824", "T2 CUTOFF 2.4K",
  * "T2 RES 040", "T2 FX 140%"; then the track and its sound again): its slabs show the four tracks */
+/* (V3.0) LEVELS' KNOB k + 1 turned: track k's LEVEL in the header ~1.5 s, as HOME's VOLUME says it ("T3 VOL 079") */
+static void levels_say(uint32_t k)
+{
+    char *e = put_s(put_u(put_s(hd_msg, "T"), (k & 3u) + 1u), " VOL ");
+    uint32_t v = ((uint32_t)clamp(trk[k & 3u].level, 0, 127) * 100u + 63u) / 127u;
+    e[0] = (char)('0' + v / 100u), e[1] = (char)('0' + v / 10u % 10u), e[2] = (char)('0' + v % 10u), e[3] = 0;
+    hd_until = fm1_ms + 1500u;
+}
 static void home_say(uint32_t k)
 {
     static const char *const W[4] = {" VOL ", " CUTOFF ", " RES ", " FX "};
@@ -1961,7 +2257,7 @@ static void step_cp(seq_step_t *d, const seq_step_t *s)
 }
 static int32_t tl_note(uint32_t c)              /* a note near c, in the SCALE */
 {
-    return (int32_t)sc_snap((uint32_t)clamp((int32_t)c - 7 + (int32_t)tl_rnd(15), 1, 127));
+    return (int32_t)sc_snap_t(sel, (uint32_t)clamp((int32_t)c - 7 + (int32_t)tl_rnd(15), 1, 127));
 }
 static void seq_tool(uint32_t w, uint32_t base)
 {
@@ -2014,7 +2310,7 @@ static void seq_tool(uint32_t w, uint32_t base)
         for (m = 2 + (int32_t)tl_rnd(2), j = 0; j < m; j++) {
             seq_step_t *s = &P->st[tl_rnd((uint32_t)n)];
             int32_t dd = (tl_rnd(2) ? 1 : -1) * (1 + (int32_t)tl_rnd(2));
-            if (s->note && tl_rnd(3)) s->note = sc_scale > 0 ? sc_walk(s->note, dd) : clamp(s->note + dd, 1, 127);
+            if (s->note && tl_rnd(3)) s->note = sc_st(sel) > 0 ? sc_walk_t(sel, s->note, dd) : clamp(s->note + dd, 1, 127);
             else if (s->note) step_off(s);
             else s->note = tl_note(c);
             if (!s->note) step_off(s);
@@ -2054,6 +2350,7 @@ static void batt_poll(void)
 #include "compat.c"                   /* (host mode: saves across versions, tests/run_host.sh) */
 #include "probe.c"                    /* (host mode: "T probe", the MIDI clock's test) */
 #endif
+#define FX_ON ((b_down >> BTN_FX & 1u) | fx_lock)   /* (the FX layer is open: FX held, or locked (V3.0)) */
 static void app_main(void)
 {
     uint32_t prev = 0, k, b_down = 0, b_used = 0, t_down[14] = {0}, rec = 0,
@@ -2065,8 +2362,17 @@ static void app_main(void)
     seq_init();
     store_boot();                               /* the working project and the slots, as the FM-1 was left */
     pj_slot = slot_cur;
+    gsl_load();                                 /* (V3.0: the generative slots, from the settings' sector) */
     sys_load();                                 /* (the settings: the octave, SYSTEM's; the accent before the boot
                                                  * screen) */
+#ifdef DINGHY_HOST
+    if (getenv("GRIMM_THEME")) {                /* (host mode, tests/stress.sh: THEME N from the start, as if saved) */
+        sy_theme = atoi(getenv("GRIMM_THEME"));
+        if (getenv("GRIMM_GLOW")) sy_glow = atoi(getenv("GRIMM_GLOW"));
+        sys_sync();
+        set_dirty = 0;
+    }
+#endif
 
     ui_boot();                                  /* (the boot screen, UI_BOOT_MS: ui_update moves it) */
     if ((k = smp_erased()) != 0u) {             /* the factory samples into the slots that hold nothing (samples.c),
@@ -2107,10 +2413,26 @@ static void app_main(void)
 #endif
 
     for (;;) {
-        uint32_t keys, down, up, rel, b, n, lit = 0, base = (uint32_t)(KEY0 + 12 * set.oct);
+        uint32_t keys, down, up, rel, b, n, lit = 0, blk = 0, base = (uint32_t)(KEY0 + 12 * set.oct);
         uint8_t st, d1, d2;
         int32_t d;
         platform_poll();
+        if (sc_mode)                            /* (V3.0: SCALE's MODE SOLO: a track with no own scale yet (MIX -> SOLO, a slot or project made before) gets a copy of the main
+                                                 * one: nothing changes key; the audio side treats it as the main's meanwhile) */
+            for (k = 0; k < NT; k++)
+                if (!trk[k].sc_has) trk[k].sc_or = sc_root, trk[k].sc_os = sc_scale, trk[k].sc_has = 1;
+#ifdef DINGHY_HOST
+        if (host_theme_set >= 0) {              /* (a test script's "theme N": as the knob or the editor sets it) */
+            if (host_theme_set & 0x100) sy_glow = host_theme_set & 1;
+            else sy_theme = host_theme_set;
+            host_theme_set = -1;
+            sys_sync();
+        }
+        if (host_page_set >= 0) {               /* (a test script's "page N") */
+            if (host_page_set < (int32_t)NPAGE) page = (uint32_t)host_page_set;
+            host_page_set = -1;
+        }
+#endif
         {                                       /* DRUM: a DUNGEON key struck on the track selected, the sequencer
                                                  * stopped: the header names its instrument */
             static uint32_t dk_seen;
@@ -2169,6 +2491,14 @@ static void app_main(void)
             set_latch(!trk[sel].latch);
             b_used |= 1u << BTN_SEL;
             hd_say(trk[sel].latch ? "LATCH ON" : "LATCH OFF");
+        } else if ((b & (1u << BTN_OCT_DOWN)) && (b_down >> BTN_FX & 1u)) {   /* (V3.0) FX held + OCT-: the FX layer locked open: every FX-held function works without holding FX
+                                                 * (the keys: GENERATE, the tricks; no notes) till HOME; the PERFORM page open; the FX light blinks slowly. Letting FX go: no page change */
+            if (!fx_lock) {
+                fx_lock = 1;
+                if (page != PG_PERFORM) pf_back = page, page = PG_PERFORM;
+                hd_say("FX LOCKED");
+            }
+            b_used |= 1u << BTN_FX;
         } else if ((b & OCT_BOTH) && (b_down >> BTN_EDIT & 1u)) {   /* EDIT held + OCT-: undo; + OCT+: redo */
             if (b & (1u << BTN_OCT_DOWN)) hd_say(undo() ? "NOTHING TO UNDO" : "UNDO");
             if (b & (1u << BTN_OCT_UP)) hd_say(redo() ? "NOTHING TO REDO" : "REDO");
@@ -2193,7 +2523,7 @@ static void app_main(void)
         } else if (PAGES[page].btn == BTN_SAVE) {   /* SAVE's menus: OCT+ confirms (the ACTION), OCT- backs out */
             if (b & (1u << BTN_OCT_UP)) sv_do();
             if (b & (1u << BTN_OCT_DOWN)) page = back_page;
-        } else {
+        } else if (!fx_lock) {                  /* (V3.0: the FX layer locked: the octave buttons do nothing, no notes to play) */
             if (b & (1u << BTN_OCT_DOWN)) { oct_before = set.oct; if (set.oct > -2) { set.oct--; set_dirty = 1; set_t = fm1_ms; } }
             if (b & (1u << BTN_OCT_UP)) { oct_before = set.oct; if (set.oct < 2) { set.oct++; set_dirty = 1; set_t = fm1_ms; } }
             if (b & OCT_BOTH) {                 /* (the octave in the header a moment: "OCTAVE +1") */
@@ -2201,6 +2531,13 @@ static void app_main(void)
                 e[0] = set.oct < 0 ? '-' : '+', e[1] = (char)('0' + (set.oct < 0 ? -set.oct : set.oct)), e[2] = 0;
                 hd_until = fm1_ms + 1500u;
             }
+        }
+        if ((b & (1u << BTN_HOME)) && fx_lock) {   /* (V3.0) HOME: the FX layer unlocked (the tricks off), the HOME page */
+            fx_lock = 0;
+            pf_keys = 0, pf_held = 0, gen_kd = gen_ku = 0;
+            page = PG_HOME;
+            b &= ~(1u << BTN_HOME);
+            hd_say("FX UNLOCKED");
         }
         for (k = 0; k < 14u; k++)               /* the pages: a button without a hold function on its press; one with,
                                                  * when let go (unless its hold was used) */
@@ -2216,6 +2553,7 @@ static void app_main(void)
         if (ck_trans != ck_seen) ck_seen = ck_trans, playing = seq_on;   /* (its START / STOP: PLAY follows) */
         if (song_end) song_end = 0, playing = 0;   /* (a SONG played out: stopped) */
         if (b & (1u << BTN_PLAY)) {             /* PLAY/STOP: all four tracks' sequences (a song: song.c) */
+            sj_edges++;                         /* (V3.0 health: the PLAY button's presses as the input layer gave them) */
             playing ^= 1u;
             nq_put(playing ? NQ_PLAY : NQ_STOP, 0, (uint32_t)slot_cur & 3u);
         }
@@ -2320,6 +2658,12 @@ static void app_main(void)
                     b_used |= 1u << BTN_SEQ;
                     continue;
                 }
+                if (k == BK[0]) {               /* SEQ held + F#3 (V3.0): CLICK on, off (not saved: off at power-on) */
+                    cl_on ^= 1u;
+                    hd_say(cl_on ? "CLICK ON" : "CLICK OFF");
+                    b_used |= 1u << BTN_SEQ;
+                    continue;
+                }
             }
             if (save_held) {                    /* SAVE held: white keys 1..4 recall A..D, 5..8 save into them */
                 uint32_t w;
@@ -2330,7 +2674,7 @@ static void app_main(void)
                 b_used |= 1u << BTN_SAVE;
                 continue;
             }
-            if ((b_down >> BTN_FX & 1u) && k != 0u) {   /* FX held + G3 .. F4: a trick, while its key is held */
+            if (FX_ON && k != 0u) {             /* FX held (or locked) + G3 .. F4: a trick, while its key is held */
                 uint32_t w;
                 for (w = 1; w < 8u && WK[w] != k; w++)
                     ;
@@ -2341,19 +2685,20 @@ static void app_main(void)
                     continue;
                 }
             }
-            if ((b_down >> BTN_FX & 1u) && gen_bk(k) >= 0) {   /* (V2) FX held + GENERATE's keys (gen_key) */
+            if (FX_ON && gen_bk(k) >= 0) {      /* (V2) FX held (or locked) + GENERATE's keys (gen_key) */
                 int32_t w = gen_bk(k);
                 if (w < 4) gen_kd |= (uint8_t)(1u << w), gen_ku &= (uint8_t)~(1u << w);
                 else gen_key((uint32_t)w);
                 b_used |= 1u << BTN_FX;
                 continue;
             }
-            if ((b_down >> BTN_FX & 1u) && k == 0u) {   /* FX held + F3: FREEZE */
+            if (FX_ON && k == 0u) {             /* FX held (or locked) + F3: FREEZE */
                 ge_freeze ^= 1u;
                 b_used |= 1u << BTN_FX;
                 continue;
             }
-            n = sc_snap(base + k);              /* (a SCALE: its nearest note) */
+            if (fx_lock) continue;              /* (V3.0: locked: the other keys have no FX function and play no notes) */
+            n = sc_snap_t(sel, base + k);       /* (a SCALE: its nearest note) */
             ch_last = (int32_t)n;
             if (rec && !(playing && trk[sel].arp)) {   /* REC: the note into the track's sequence (stopped: the
                                                  * cursor's step, the cursor on; playing: the nearest step), heard while
@@ -2376,7 +2721,7 @@ static void app_main(void)
                     if (k == BTN_SAVE && PAGES[page].btn != BTN_SAVE) back_page = page;   /* (OCT- comes back here) */
                     page = next_page(k);
                 }
-                if (k == BTN_FX && page == PG_PERFORM) page = pf_back;   /* (PERFORM: back where it was) */
+                if (k == BTN_FX && page == PG_PERFORM && !fx_lock) page = pf_back;   /* (PERFORM: back where it was; locked: it stays) */
                 b_down &= ~(1u << k);
             }
 
@@ -2386,7 +2731,9 @@ static void app_main(void)
                 if ((b_down >> BTN_SEL & 1u) && PAGES[page].btn == BTN_SEQ) lock_turn(k, d);
                 else knob_turn(page, k, d), learn_knob(page, k);   /* (LEARN: this one's parameter) */
                 if (page == PG_HOME) home_say(k);   /* (HOME: what it changed, in the header a moment) */
+                if (page == PG_LEVELS) levels_say(k);   /* (V3.0: LEVELS: track k's, in the header) */
                 if (b_down >> BTN_SEL & 1u) b_used |= 1u << BTN_SEL;
+                ui_kn_pg = page, ui_kn_last = k;   /* (V3.0: BRUTAL's selected block: the knob turned last on this page) */
                 t_touch = fm1_ms;
             }
 
@@ -2439,7 +2786,7 @@ static void app_main(void)
             if (set.mch >= MCH_ALL) t = sel;
             else if (c - set.mch < NT) t = c - set.mch;
             else continue;                      /* (not one of the tracks' channels) */
-            n = sc_snap(d1);                    /* (a SCALE: its nearest note) */
+            n = sc_snap_t(t, d1);               /* (a SCALE: its nearest note) */
             if (on && t == sel) ch_last = (int32_t)n;
             if (off && (midi_held[d1] >> (4u + t) & 1u)) {   /* (V2) the off of a note that came again before it (a DAW's
                                                  * loop: the earlier one's off, late): passed over, the note goes on */
@@ -2473,25 +2820,37 @@ static void app_main(void)
                                                  * number as it came, a step's note */
             uint32_t id = lat_id[k], o = lat_src[k] == SRC_SEQ ? lat_root[k] : id >= MIDI_ID(0) ? id - MIDI_ID(0) : 255u;
             if (lat_trk[k] != sel || lat_src[k] == SRC_ARP) continue;   /* (the arp's: its keys, below) */
-            if (lat_src[k] == SRC_KEY && id < 27u) lit |= 1u << id;
-            else if (o >= base && o < base + 27u) lit |= 1u << (o - base);
+            if (lat_src[k] == SRC_KEY && id < 27u) {   /* (V3.0: a latched hand-played note: its key steady; the octave moved so its key plays
+                                                 * another pitch now: the key blinks) */
+                if (trk[sel].latch && lat_root[k] != sc_snap_t(sel, base + id)) blk |= 1u << id;
+                else lit |= 1u << id;
+            } else if (o >= base && o < base + 27u) lit |= 1u << (o - base);
         }
         for (k = 0; k < arp[sel].n && k < ARP_N; k++) {   /* ARP: the keys (MIDI notes) in its list */
             uint32_t id = arp[sel].id[k], o = id >= MIDI_ID(0) ? id - MIDI_ID(0) : 255u;
-            if (id < 27u) lit |= 1u << id;
-            else if (o >= base && o < base + 27u) lit |= 1u << (o - base);
+            if (id < 27u) {                     /* (V3.0: the same for the arp's list: its root is the note the key played) */
+                if (trk[sel].latch && arp[sel].root[k] != sc_snap_t(sel, base + id)) blk |= 1u << id;
+                else lit |= 1u << id;
+            } else if (o >= base && o < base + 27u) lit |= 1u << (o - base);
         }
         if (b_down >> BTN_SEQ & 1u)             /* (SEQ held: the tools' eight keys lit) */
             for (k = 0; k < 8u; k++) lit |= 1u << WK[k];
+        if (b_down >> BTN_SEQ & 1u)             /* (V3.0: F#3 lit while CLICK is on) */
+            lit |= (cl_on & 1u) << BK[0];
         if (glo_held)                           /* (GLO held: keys 1..4 lit for the tracks muted, 5..8 soloed) */
-            for (lit = 0, k = 0; k < 4u; k++) lit |= (trk_mute >> k & 1u) << WK[k] | (trk_solo >> k & 1u) << WK[4u + k];
+            for (lit = blk = 0, k = 0; k < 4u; k++) lit |= (trk_mute >> k & 1u) << WK[k] | (trk_solo >> k & 1u) << WK[4u + k];
         if (save_held)                          /* (SAVE held: keys 1..4 lit for the slots used) */
-            for (lit = 0, k = 0; k < 4u; k++) lit |= (uint32_t)slot_used(k) << WK[k];
-        if (b_down >> BTN_FX & 1u) {            /* (FX held: the eight tricks' keys glow; one on: lit; V2: GENERATE's
+            for (lit = blk = 0, k = 0; k < 4u; k++) lit |= (uint32_t)slot_used(k) << WK[k];
+        if (FX_ON) {                            /* (FX held, or locked: the eight tricks' keys glow; one on: lit; V2: GENERATE's
                                                  * eight black keys glow, T1 .. T4's lit while they generate) */
             for (k = 0; k < 8u; k++) lit |= (k ? pf_held >> (k - 1u) & 1u : ge_freeze & 1u) << WK[k];
             for (k = 0; k < 4u; k++) lit |= (gen_on >> k & 1u) << BK[k];
         }
+        if (click_flash() && playing && !(b_down >> BTN_SEQ & 1u) && !glo_held && !save_held && !FX_ON)
+            lit |= 1u << BK[0];                 /* (V3.0: CLICK on, playing: F#3 flashes with every click, longer on beat 1; a
+                                                 * note's light on it is on anyway, the note wins; no flash where the key
+                                                 * means something else: SEQ / GLO / SAVE / FX held) */
+        blk &= ~lit;                            /* (a key lit steady for another reason: steady) */
         for (k = 0; k < 27u; k++) {
             uint32_t wk, bk;
             for (wk = 0; wk < 8u && WK[wk] != k; wk++)
@@ -2499,12 +2858,22 @@ static void app_main(void)
             for (bk = 0; bk < 8u && BK[bk] != k; bk++)
                 ;
             fm1_led_key(KEY_LED(k), lit >> k & 1u);
-            fm1_led_glow(KEY_LED(k), (wk < 8u || bk < 8u) && (b_down >> BTN_FX & 1u));
+            fm1_led_blink_key(KEY_LED(k), blk >> k & 1u);   /* (V3.0: the slow blink, kept by the key-scan tick (hal/fm1_input.h): written once a
+                                                 * pass with the same value, never toggled here) */
+            fm1_led_glow(KEY_LED(k), (wk < 8u || bk < 8u) && FX_ON);
         }
         fm1_led_key(BTN_OCT_DOWN, set.oct < 0);
         fm1_led_key(BTN_OCT_UP, set.oct > 0);
-        for (k = 0; k < 14u; k++)               /* the button whose page is open */
-            if (BTN_PAGES >> k & 1u) fm1_led_key(k, PAGES[page].btn == k);
+        for (k = 0; k < 14u; k++)               /* the button whose page is open (SEL: below, written once) */
+            if ((BTN_PAGES & ~(1u << BTN_SEL)) >> k & 1u) fm1_led_key(k, PAGES[page].btn == k && !(k == BTN_FX && fx_lock));   /* (locked: the FX light blinks, below) */
+        /* (V3.0) SEL: lit and steady = the selected track's chord mode is on (on any page); the SCALE or CHORD page open with
+         * chord mode off: a slow blink of the full light (FM1_BLINK_MS lit, as long dark), kept by the key-scan tick (hal/
+         * fm1_input.h fm1_led_blink_key): this loop only says "blinks", the same value every pass, no time kept here; dark =
+         * neither. (V3.0-d9a40 timed the blink here and the light stayed on, on the FM-1, though the code and the host test
+         * agree; no cause found, so the timing moved to the tick.) */
+        fm1_led_key(BTN_SEL, trk[sel].chord);
+        fm1_led_blink_key(BTN_FX, fx_lock != 0);   /* (V3.0: the FX layer locked: the FX light blinks slowly, the same blink as SEL's, kept by the tick) */
+        fm1_led_blink_key(BTN_SEL, !trk[sel].chord && PAGES[page].btn == BTN_SEL);
         fm1_led_key(BTN_PLAY, playing);
         fm1_led_key(BTN_REC, rec || song_rec);
 
@@ -2517,6 +2886,7 @@ static void app_main(void)
             lcd_light(0);
         }
         batt_poll();
+        vis_tk_on = !scr_dark && (page == PG_LEVELS || page == PG_MIX1);   /* (V3.0: the meters' measure only while one is shown) */
         if (!scr_dark) ui_update(set.oct);
 #ifdef GRIMM_STRESS
         stress_poll();
@@ -2537,21 +2907,36 @@ static void app_main(void)
         }
 
         {                                       /* (a save waits for silence: since when) */
-            uint32_t w = !playing && (as_wait || sv_pend >= 0) && !voices_silent();
+            uint32_t w = !playing && (as_wait || sv_pend >= 0) && !save_gate(fm1_ms - t_touch);
             if (w && !sv_wait) sv_said = fm1_ms;
             sv_wait = w;
+            if (!slot_dirty) sl_pend = 0;       /* (V3.0: a slot saved or erased by hand: its flash write done) */
+            sl_wait = sl_pend && (playing || as_wait);
         }
-        if (set_dirty && quiet() && !playing && fm1_ms - set_t > (usb_recording() ? SAVE_REST_REC_MS : 2000u)) {   /* 2 s
+        if (set_dirty && save_gate(fm1_ms - t_touch) && !playing && fm1_ms - set_t > (usb_recording() ? SAVE_REST_REC_MS : 2000u)) {   /* 2 s
                                                  * after the change, when silent (rc11: a computer recording from the USB
                                                  * audio: a minute, SAVE_REST_REC_MS) */
+            fg_begin();
             settings_save(&set, sizeof set);
+            fg_end();
             set_dirty = 0;
         }
         {                                       /* (rc9) the overload guard let a voice go: said */
             static uint32_t shed_seen;
             if (shed_n != shed_seen) shed_seen = shed_n, hd_say("CPU FULL: NOTE DROPPED");
         }
-        if (!playing && sv_pend >= 0 && voices_silent()) {   /* SOUNDS: a SAVE or CLEAR that waited (the stop, silence) */
+        {                                       /* (V3.0) the voices ran out: a note dropped (VOICES FULL), a note that took another track's
+                                                 * voice (NOTE TAKEN): the header ~1.5 s, once in that time at most (the counts come from
+                                                 * the audio path; this loop only reads them and draws) */
+            static uint32_t full_seen, take_seen, said_t;
+            uint32_t f = vo_full_n, tk = vo_take_n;
+            if ((f != full_seen || tk != take_seen) && (!said_t || fm1_ms - said_t >= VO_SAY_MS)) {
+                hd_say(f != full_seen ? "VOICES FULL" : "NOTE TAKEN");
+                said_t = fm1_ms;
+            }
+            full_seen = f, take_seen = tk;
+        }
+        if (!playing && sv_pend >= 0 && save_gate(fm1_ms - t_touch)) {   /* SOUNDS: a SAVE or CLEAR that waited (the stop, silence) */
             sv_sound((uint32_t)sv_pend, sv_pend_slot, sv_pend_cat, sv_pend_trk);
             sv_pend = -1;
         }
@@ -2560,11 +2945,11 @@ static void app_main(void)
          * says so */
         if (playing) as_wait = 0;
         if (!playing && !ed_open() && fm1_ms - t_touch >= (usb_recording() ? SAVE_REST_REC_MS : 2500u) &&
-            (!as_last || fm1_ms - as_last >= 20000u) &&
+            (!as_last || fm1_ms - as_last >= 20000u || sl_pend) &&   /* (V3.0: not the 20 s between two autosaves for a slot saved by hand: it goes at once the hands rest) */
             fm1_ms >= as_next) {                /* (an editor's PUT open: its bytes are in st_img) */
             uint32_t g = st_gen;
             as_next = fm1_ms + 500u;
-            if (!voices_silent())               /* (no flash while a voice sounds: it waits, if there is anything) */
+            if (!save_gate(fm1_ms - t_touch))   /* (no flash while a voice sounds or the output is above -60 dBFS: it waits, if there is anything; V3.0) */
                 as_wait = (uint32_t)autosave_due();
             else {
                 as_wait = 0;
