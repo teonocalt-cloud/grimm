@@ -44,6 +44,12 @@ typedef struct {
     int32_t live;
 } dk_voice_t;
 
+static int32_t dk_key(int32_t note)              /* DUNGEON: a key -> its index in DK_KEY_* (folded by octaves) */
+{
+    while (note < DK_KEY_LO) note += 12;
+    while (note > DK_KEY_HI) note -= 12;
+    return note - DK_KEY_LO;
+}
 static inline uint32_t dk_rand(dk_voice_t *v)
 {
     uint32_t x = v->rng;
@@ -109,8 +115,9 @@ static void dk_begin(dk_voice_t *v, int32_t note, int32_t vel, const int32_t *p,
     const dk_def_t *d;
     note = clamp(note, 0, 127);
     if (kit == 0) {
-        d = &DK_DEF[DK_KEY_DEF[note]];
-        f0 = DK_KEY_F0[note] ? DK_KEY_F0[note] : d->f0_q4;
+        int32_t k = dk_key(note);
+        d = &DK_DEF[DK_KEY_DEF[k]];
+        f0 = DK_KEY_F0[k] ? DK_KEY_F0[k] : d->f0_q4;
     } else {
         d = &DK_DEF[DK_KIT_DEF[kit]];
     }
@@ -163,9 +170,9 @@ static void dk_begin(dk_voice_t *v, int32_t note, int32_t vel, const int32_t *p,
     v->blk = 0;
     v->live = 1;
     v->hit = 0;
-    dk_strike(v, d->hit_gain[0]);
+    dk_strike(v, DK_HIT_GAIN[d->hits][0]);
     v->hit = 1;
-    v->next_hit = d->nh > 1 ? d->hit_blk[1] : 0;
+    v->next_hit = d->nh > 1 ? DK_HIT_BLK[d->hits][1] : 0;
 }
 
 /* the same key again while it rings: struck anew, the sound still ringing under it */
@@ -177,9 +184,9 @@ static void dk_restrike(dk_voice_t *v, int32_t vel)
     v->live = 1;
     v->hit = 0;
     v->blk = 0;
-    dk_strike(v, v->d->hit_gain[0]);
+    dk_strike(v, DK_HIT_GAIN[v->d->hits][0]);
     v->hit = 1;
-    v->next_hit = v->d->nh > 1 ? v->d->hit_blk[1] : 0;
+    v->next_hit = v->d->nh > 1 ? DK_HIT_BLK[v->d->hits][1] : 0;
 }
 
 /* DK_CTL frames into y (Q15, written); returns 0 once the voice is silent */
@@ -192,10 +199,10 @@ static int32_t dk_block(dk_voice_t *v, int32_t *y)
     if (!v->live || !d)
         return 0;
     while (v->hit < d->nh && v->next_hit <= v->blk) {   /* the further strikes */
-        dk_strike(v, d->hit_gain[v->hit]);
+        dk_strike(v, DK_HIT_GAIN[d->hits][v->hit]);
         v->hit++;
         if (v->hit < d->nh)                     /* chains: a little early or late (0 .. 20 ms) */
-            v->next_hit = d->hit_blk[v->hit] + (d->jitter ? (int32_t)(dk_rand(v) >> 27) : 0);
+            v->next_hit = DK_HIT_BLK[d->hits][v->hit] + (d->jitter ? (int32_t)(dk_rand(v) >> 27) : 0);
     }
     if (v->pstart != 4096) {                    /* the pitch glide: inc0 x (1 + (start - 1) x glide) */
         int32_t m = 4096 + (int32_t)(((int64_t)(v->pstart - 4096) * v->glide) >> 24);   /* Q12 */
@@ -309,7 +316,7 @@ static void drum_begin(voice_t *v)              /* a note from silence (voice_be
     uint32_t t = v->trk % NT;
     dk_begin(&dk_slot[v - vc], v->note, dk_vel(v), p, clamp(p[0], 0, DK_NKIT - 1) ? vinc(VP16(v)) : 0u);
     if (!clamp(p[0], 0, DK_NKIT - 1)) {
-        dk_hit_name[t] = (uint8_t)(DK_KEY_NAME[v->note & 127u] + 1u);
+        dk_hit_name[t] = (uint8_t)(DK_KEY_NAME[dk_key((int32_t)(v->note & 127u))] + 1u);
         dk_hits[t]++;
     }
 }

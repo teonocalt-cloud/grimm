@@ -175,13 +175,14 @@ lines = ["/* drum_kit.h: written by tools/gen_drum_kit.py (not by hand: change t
          "    uint16_t pstart_q12; uint8_t pglide;   /* the pitch glide: its start (Q12, 4096: none), time */",
          "    int16_t nlev; uint8_t ntype, nres, nt60; uint16_t ncut, natk;   /* the noise: level Q15, filter, attack (blocks) */",
          "    int16_t mlev;                   /* the metal, Q15 */",
-         "    uint16_t hit_blk[DK_NH]; uint8_t hit_gain[DK_NH];",
+         "    uint8_t hits;                   /* its strikes: DK_HIT_BLK[hits], DK_HIT_GAIN[hits] (0: one strike) */",
          "    int16_t gain_q12;",
          "    uint16_t shimmer_q15;           /* shimmer: the partials' pitch wavering, Q15 (0.003 = 98) */",
          "    int16_t clev; uint8_t ctype, cres, ct60; uint16_t ccut;   /* the attack (mallet): a short filtered noise */",
          "    uint8_t vel_linear, vel_bright; /* velocity: 1 linear force (else squared); 1: the upper partials follow it */",
          "} dk_def_t;",
          "static const dk_def_t DK_DEF[DK_NDEF] = {"]
+HITS = [([0] * NH, [255] + [0] * (NH - 1))]     # (row 0: one strike, the most instruments')
 for n in names:
     d = D[n]
     parts = d.get("parts", [])
@@ -197,38 +198,44 @@ for n in names:
     cl = d.get("click", (0, BP, 1000, 0, .01))
     hb = ([q(h[0] / 1000 * FS / CTL, 1) for h in hits] + [0] * NH)[:NH]
     hg = ([q(h[1], 255) for h in hits] + [0] * NH)[:NH]
+    if (hb, hg) not in HITS:
+        HITS.append((hb, hg))
     lines.append(f"    /* {d['name']} */")
     lines.append(f"    {{{q(d['f0'], 16)}, {len(parts)}, {len(hits)}, {d.get('jitter', 0)}, {1 if d.get('fixed') else 0}, "
                  f"{{{', '.join(map(str, ratio))}}}, {{{', '.join(map(str, amp))}}}, {{{', '.join(map(str, t60))}}}, "
                  f"{{{', '.join(map(str, bl))}}}, {t60i(d.get('bloom', .5))}, {q(ps, 4096)}, {t60i(pg)}, "
                  f"{q(nl, 32767)}, {nt}, {nr}, {t60i(nt60)}, {cut(nc)}, {max(0, q(na * FS / CTL, 1))}, "
-                 f"{q(d.get('metal', 0), 32767)}, {{{', '.join(map(str, hb))}}}, {{{', '.join(map(str, hg))}}}, {q(d.get('gain', 1), 4096)}, {q(d.get('shimmer', 0), 32768)}, "
+                 f"{q(d.get('metal', 0), 32767)}, {HITS.index((hb, hg))}, {q(d.get('gain', 1), 4096)}, {q(d.get('shimmer', 0), 32768)}, "
                  f"{q(cl[0], 32767)}, {cl[1]}, {cl[3]}, {t60i(cl[4])}, {cut(cl[2])}, "
                  f"{d.get('vel_linear', 0)}, {d.get('vel_bright', 1)}}},")
 lines.append("};")
-km = [(0, 0, "")] * 128
-for note in range(128):
-    k = note
-    while k < 35:
-        k += 12
-    while k > 81:
-        k -= 12
-    while k not in KEYMAP:
-        k -= 1
+lines.append(f"#define DK_NHITS {len(HITS)}")
+lines.append("/* the strikes (repeated: jingles shaken, chains): blocks from the first, force 0..255 */")
+lines.append("static const uint16_t DK_HIT_BLK[DK_NHITS][DK_NH] = {" + ", ".join("{" + ", ".join(map(str, b)) + "}" for b, _ in HITS) + "};")
+lines.append("static const uint8_t DK_HIT_GAIN[DK_NHITS][DK_NH] = {" + ", ".join("{" + ", ".join(map(str, g)) + "}" for _, g in HITS) + "};")
+LO, HI = min(KEYMAP), max(KEYMAP)
+assert set(range(LO, HI + 1)) == set(KEYMAP)    # (every key LO .. HI an instrument: the others fold by octaves)
+km = []
+for k in range(LO, HI + 1):
     inst, f0 = KEYMAP[k]
-    km[note] = (idx[inst], q(f0, 16), KEY_NAME[k])
-lines.append("/* DUNGEON: key -> instrument, its own f0 (Hz x 16; 0: the instrument's) */")
-lines.append("static const uint8_t DK_KEY_DEF[128] = {" + ", ".join(str(a) for a, _, _ in km) + "};")
-lines.append("static const uint32_t DK_KEY_F0[128] = {" + ", ".join(str(b) for _, b, _ in km) + "};")
-lines.append("/* DUNGEON: each key's name (the header shows it as it sounds); past 35 .. 81, its folded key's */")
+    assert q(f0, 16) < 65536
+    km.append((idx[inst], q(f0, 16), KEY_NAME[k]))
+lines.append(f"/* DUNGEON: key DK_KEY_LO + i -> instrument, its own f0 (Hz x 16; 0: the instrument's); the keys under DK_KEY_LO\n"
+             f" * and over DK_KEY_HI fold by octaves (drums.c dk_key) */")
+lines.append(f"#define DK_KEY_LO {LO}")
+lines.append(f"#define DK_KEY_HI {HI}")
+lines.append(f"static const uint8_t DK_KEY_DEF[{HI - LO + 1}] = {{" + ", ".join(str(a) for a, _, _ in km) + "};")
+lines.append(f"static const uint16_t DK_KEY_F0[{HI - LO + 1}] = {{" + ", ".join(str(b) for _, b, _ in km) + "};")
+lines.append("/* DUNGEON: each key's name (the header shows it as it sounds) */")
 names_u = sorted(set(n for _, _, n in km))
 lines.append(f"#define DK_NNAME {len(names_u)}")
 lines.append("static const char *const DK_NAME[DK_NNAME] = {" + ", ".join(f'"{n}"' for n in names_u) + "};")
-lines.append("static const uint8_t DK_KEY_NAME[128] = {" + ", ".join(str(names_u.index(n)) for _, _, n in km) + "};")
+lines.append(f"static const uint8_t DK_KEY_NAME[{HI - LO + 1}] = {{" + ", ".join(str(names_u.index(n)) for _, _, n in km) + "};")
 lines.append(f"#define DK_NKIT {len(KITS)}")
 lines.append("static const char *const DK_KIT_NAME[DK_NKIT] = {" + ", ".join(f'"{k}"' for k in KITS) + "};")
 lines.append("static const uint8_t DK_KIT_DEF[DK_NKIT] = {0, " + ", ".join(str(idx[MELODIC[i]]) for i in range(1, len(KITS))) + "};")
-lines.append("/* the instruments' names (the test bench) */")
+lines.append("#ifdef DK_STANDALONE                 /* the instruments' names (the test bench only) */")
 lines.append("static const char *const DK_DEF_NAME[DK_NDEF] = {" + ", ".join(f'"{D[n]["name"]}"' for n in names) + "};")
+lines.append("#endif")
 open(OUT, "w", encoding="utf-8").write("\n".join(lines) + "\n")
 print(f"{len(names)} instruments, {len(KEYMAP)} DUNGEON keys")
